@@ -62,8 +62,11 @@ import app.abrain.ui.ListeningOrb
 import app.abrain.ui.Mark
 import app.abrain.ui.MarkTile
 import app.abrain.ui.SegmentedChoice
+import app.abrain.ui.SettingsHomeScreen
 import app.abrain.ui.SettingsScreen
 import app.abrain.ui.StatusChip
+import app.abrain.ui.ThemeMode
+import app.abrain.ui.ThemeModeStore
 import app.abrain.voice.BailianCall
 import app.abrain.voice.BailianSettings
 import app.abrain.voice.BailianSettingsStore
@@ -94,6 +97,9 @@ class MainActivity : ComponentActivity() {
     private var playJob: Job? = null
     private var showVoice by mutableStateOf(false)
     private var page by mutableStateOf(0)
+    private var showModelSettings by mutableStateOf(false)
+    private var themeMode by mutableStateOf(ThemeMode.SYSTEM)
+    private val themeStore by lazy { ThemeModeStore(applicationContext) }
     private var voiceCall by mutableStateOf<BailianCall?>(null)
     private var transcript by mutableStateOf<List<VoiceLine>?>(null)
     private var voicePermissionError by mutableStateOf(false)
@@ -120,11 +126,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.WHITE),
-        )
         RecordingNotification(this)
+        applySystemBars(themeMode)
+        themeMode = themeStore.load()
         scope.launch {
             try {
                 modelSettings = withContext(Dispatchers.IO) { modelStore.load() }
@@ -145,7 +149,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
-            ABrainTheme {
+            ABrainTheme(themeMode) {
                 if (showVoice) {
                     VoiceScreen(voiceCall, voicePermissionError, ::retryVoice, ::closeVoice)
                 } else {
@@ -153,7 +157,9 @@ class MainActivity : ComponentActivity() {
                     val archive by sessions.collectAsState()
                     val currentPlayback by playback.collectAsState()
                     val alert by message.collectAsState()
-                    BackHandler(enabled = page == 2) { page = 0 }
+                    BackHandler(enabled = page == 2) {
+                        if (showModelSettings) showModelSettings = false else page = 0
+                    }
                     Scaffold(
                         containerColor = MaterialTheme.colorScheme.background,
                         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -171,7 +177,21 @@ class MainActivity : ComponentActivity() {
                         Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
                             when (page) {
                                 1 -> MemoryScreen(modelSettings, onClose = { page = 0 }, onConfigure = { page = 2 })
-                                2 -> SettingsScreen(modelSettings, settingsNotice, settingsBusy, ::saveModelSettings)
+                                2 -> if (showModelSettings) {
+                                    SettingsScreen(modelSettings, settingsNotice, settingsBusy,
+                                        ::saveModelSettings) { showModelSettings = false }
+                                } else {
+                                    SettingsHomeScreen(
+                                        themeMode = themeMode,
+                                        onThemeMode = { mode ->
+                                            themeMode = mode
+                                            themeStore.save(mode)
+                                            applySystemBars(mode)
+                                        },
+                                        modelConfigured = modelSettings.configured,
+                                        onOpenModelSettings = { showModelSettings = true },
+                                    )
+                                }
                                 else -> ListeningScreen(status, archive, currentPlayback, alert)
                             }
                         }
@@ -339,6 +359,22 @@ class MainActivity : ComponentActivity() {
                 message.value = "请授权麦克风后再开始录音。"
             }
         }
+    }
+
+    private fun applySystemBars(mode: ThemeMode) {
+        val dark = when (mode) {
+            ThemeMode.SYSTEM -> resources.configuration.uiMode and
+                android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+            ThemeMode.LIGHT -> false
+            ThemeMode.DARK -> true
+        }
+        val barStyle = if (dark) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.WHITE)
+        enableEdgeToEdge(
+            statusBarStyle = barStyle,
+            navigationBarStyle = if (dark) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT) else barStyle,
+        )
     }
 
     private fun hasPermission(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED

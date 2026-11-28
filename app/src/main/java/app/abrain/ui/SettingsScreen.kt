@@ -67,14 +67,17 @@ import app.abrain.voice.validBailianWorkspace
 
 private data class SettingsOption(val label: String, val detail: String? = null)
 
-private val bailian = SettingsOption("阿里百炼")
+private val bailian = SettingsOption("百炼")
 private val inactive = SettingsOption("不启用")
 private val voiceModel = SettingsOption("千问 3.8 Omni Flash", BAILIAN_VOICE_MODEL)
 private val memoryModel = SettingsOption("千问 3.8 Flash", BAILIAN_MEMORY_MODEL)
 private val controlHeight = 56.dp
 
 @Composable
-internal fun SettingsScreen(saved: BailianSettings, notice: String?, busy: Boolean, onSave: (BailianSettings) -> Unit) {
+internal fun SettingsScreen(
+    saved: BailianSettings, notice: String?, busy: Boolean,
+    onSave: (BailianSettings) -> Unit, onBack: () -> Unit,
+) {
     var enabled by remember(saved) { mutableStateOf(saved.enabled) }
     var key by remember(saved) { mutableStateOf("") }
     var keyCleared by remember(saved) { mutableStateOf(false) }
@@ -95,8 +98,19 @@ internal fun SettingsScreen(saved: BailianSettings, notice: String?, busy: Boole
                     Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Text("设置", Modifier.semantics { heading() }, style = typography.headlineMedium,
-                        fontWeight = FontWeight.SemiBold)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onBack, modifier = Modifier.semantics {
+                            contentDescription = "返回设置"
+                        }) {
+                            val ink = LocalContentColor.current
+                            Canvas(Modifier.size(22.dp)) {
+                                drawLine(ink, Offset(size.width, 0f), Offset(0f, size.height / 2), 2.dp.toPx(), StrokeCap.Round)
+                                drawLine(ink, Offset(0f, size.height / 2), Offset(size.width, size.height), 2.dp.toPx(), StrokeCap.Round)
+                            }
+                        }
+                        Text("模型配置", Modifier.semantics { heading() }, style = typography.headlineMedium,
+                            fontWeight = FontWeight.SemiBold)
+                    }
                     SettingsSection("模型厂商") {
                         SettingsDropdown(
                             selected = if (enabled) bailian else inactive,
@@ -273,18 +287,18 @@ private fun SettingsDropdown(
             border = BorderStroke(1.dp, palette.outlineVariant),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 mark?.let { MarkTile(it) }
-                DropdownLabel(selected)
-            }
-            Canvas(Modifier.size(18.dp)) {
-                val middleY = size.height * .52f
-                val offset = size.width * .23f
-                val centerX = size.width / 2
-                val from = middleY + if (expanded) offset / 2 else -offset / 2
-                val to = middleY + if (expanded) -offset / 2 else offset / 2
-                drawLine(palette.primary, Offset(centerX - offset, from), Offset(centerX, to), 1.65.dp.toPx(), StrokeCap.Round)
-                drawLine(palette.primary, Offset(centerX, to), Offset(centerX + offset, from), 1.65.dp.toPx(), StrokeCap.Round)
+                DropdownLabel(selected, showDetail = false, modifier = Modifier.weight(1f))
+                Canvas(Modifier.size(14.dp)) {
+                    val middleY = size.height * .42f
+                    val offset = size.width * .26f
+                    val centerX = size.width / 2
+                    val from = middleY + if (expanded) offset / 2 else -offset / 2
+                    val to = middleY + if (expanded) -offset / 2 else offset / 2
+                    drawLine(palette.primary, Offset(centerX - offset, from), Offset(centerX, to), 1.65.dp.toPx(), StrokeCap.Round)
+                    drawLine(palette.primary, Offset(centerX, to), Offset(centerX + offset, from), 1.65.dp.toPx(), StrokeCap.Round)
+                }
             }
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false },
@@ -306,11 +320,12 @@ private fun SettingsDropdown(
 }
 
 @Composable
-private fun DropdownLabel(option: SettingsOption) {
-    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-        Text(option.label, style = MaterialTheme.typography.labelLarge)
-        option.detail?.let {
-            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun DropdownLabel(option: SettingsOption, showDetail: Boolean = true, modifier: Modifier = Modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Text(option.label, maxLines = 1, style = MaterialTheme.typography.labelLarge)
+        if (showDetail) option.detail?.let {
+            Text(it, maxLines = 1, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

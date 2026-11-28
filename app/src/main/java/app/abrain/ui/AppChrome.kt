@@ -109,7 +109,7 @@ internal fun SegmentedChoice(labels: List<String>, selected: Int, onSelect: (Int
             val shape = RoundedCornerShape(14.dp)
             Box(
                 Modifier.weight(1f).heightIn(min = 48.dp).clip(shape)
-                    .background(if (active) Color.White else Color.Transparent)
+                    .background(if (active) palette.surfaceContainerHigh else Color.Transparent)
                     .then(if (active) Modifier.border(1.dp, palette.outlineVariant, shape) else Modifier)
                     .selectable(selected = active, role = Role.Tab, onClick = { onSelect(index) })
                     .padding(horizontal = 5.dp, vertical = 7.dp),
