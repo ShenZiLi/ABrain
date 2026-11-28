@@ -29,8 +29,11 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 
+internal enum class CallPhase { CONNECTING, LISTENING, ANSWERING, RECONNECTING, ENDED }
+
 internal data class CallState(
-    val status: String = "正在连接阿里百炼",
+    val status: String = "连接中...",
+    val phase: CallPhase = CallPhase.CONNECTING,
     val live: Boolean = false,
     val speaking: Boolean = false,
     val ended: Boolean = false,
@@ -39,7 +42,7 @@ internal data class CallState(
     val lines: List<VoiceLine> = emptyList(),
 )
 
-internal class BailianCall(context: Context, settings: BailianSettings) {
+internal class BailianCall(context: Context, private val settings: BailianSettings) {
     private val app = context.applicationContext
     private val audioManager = app.getSystemService(AudioManager::class.java)
     private val thread = HandlerThread("ABrain voice call").apply { start() }
@@ -58,15 +61,22 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
     private var previousAudioDevice: AudioDeviceInfo? = null
     private var changedDevice = false
     private var closed = false
+    private var reconnectAttempts = 0
+    private var reconnecting = false
     private val turns = VoiceTurns()
     private var ordinal = 0
     private val samples = ShortArray(640)
-    private val startupTimeout = Runnable { finish("连接百炼超时，请检查网络。") }
+    private val startupTimeout = Runnable { finish("网络延迟较高，请继续等待或挂断重试。") }
+    private val reconnectTimeout = Runnable { finish("连接异常，请挂断重试。") }
 
     init {
-        val request = bailianRequest(settings)
+        openSocket()
+    }
+
+    private fun openSocket() {
         worker.post {
-            socket = bailianHttp.newWebSocket(request, object : WebSocketListener() {
+            if (closed) return@post
+            socket = bailianHttp.newWebSocket(bailianRequest(settings), object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     worker.post {
                         if (!closed) try {
@@ -79,24 +89,43 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(1000, null)
-                    worker.post { finish("语音连接已结束。") }
+                    worker.post { disconnected("语音连接已结束。") }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    worker.post {
-                        finish(bailianFailure(response?.code))
-                    }
+                    worker.post { disconnected(bailianFailure(response?.code), response?.code) }
                 }
             })
-            worker.postDelayed(startupTimeout, 25_000)
+            if (reconnecting) worker.postDelayed(reconnectTimeout, 12_000)
+            else worker.postDelayed(startupTimeout, 25_000)
         }
     }
+
+    private fun disconnected(reason: String, code: Int? = null) {
+        if (closed || reconnecting) return
+        worker.removeCallbacks(startupTimeout)
+        val permanent = code in setOf(401, 403, 429) || reason.startsWith("百炼")
+        if (!state.value.live || !networkRelated(reason) || reconnectAttempts >= MAX_RECONNECT || permanent) {
+            finish(reason)
+            return
+        }
+        reconnectAttempts++
+        reconnecting = true
+        mutableState.value = mutableState.value.copy(
+            status = "当前网络波动中，正在重新连接", phase = CallPhase.RECONNECTING,
+        )
+        socket = null
+        worker.postDelayed({ openSocket() }, RECONNECT_DELAY_MS * reconnectAttempts)
+    }
+
+    private fun networkRelated(reason: String): Boolean =
+        reason.contains("网络") || reason.contains("连接") || reason.contains("超时")
 
     fun interrupt() {
         worker.post {
             val reply = turns.head
             if (!closed && reply != null) try {
-                val cancelUpstream = reply.status == null && !turns.anotherReplyGenerating(reply)
+                val cancelUpstream = !reconnecting && reply.status == null && !turns.anotherReplyGenerating(reply)
                 endReply(reply, interrupted = true)
                 if (cancelUpstream) send(JSONObject().put("type", "response.cancel"))
             } catch (_: Exception) {
@@ -114,7 +143,7 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
                 if (muted) {
                     source.stop()
                     turns.clearSpeech()
-                    send(JSONObject().put("type", "input_audio_buffer.clear"))
+                    if (!reconnecting) send(JSONObject().put("type", "input_audio_buffer.clear"))
                     archivedPcm?.pause()
                 } else {
                     source.startRecording()
@@ -135,10 +164,25 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
     private fun event(event: JSONObject) {
         when (event.getString("type")) {
             "session.created" -> send(bailianSessionUpdate())
-            "session.updated" -> if (mic == null) startAudio()
+            "session.updated" -> if (mic == null) {
+                startAudio()
+            } else if (reconnecting) {
+                reconnecting = false
+                worker.removeCallbacks(reconnectTimeout)
+                while (true) {
+                    val reply = turns.head ?: break
+                    endReply(reply, interrupted = false)
+                }
+                mutableState.value = mutableState.value.copy(
+                    status = "网络已恢复，连接正常", phase = CallPhase.LISTENING,
+                )
+                worker.postDelayed({ if (!closed && !reconnecting) refreshReply() }, 1_200)
+            }
             "input_audio_buffer.speech_started" -> if (!state.value.muted) {
                 event.optString("item_id").takeIf { it.isNotBlank() }?.let(turns::heardSpeech)
-                if (!turns.active) mutableState.value = mutableState.value.copy(status = "正在听你说")
+                if (!turns.active) mutableState.value = mutableState.value.copy(
+                    status = "正在听...", phase = CallPhase.LISTENING,
+                )
             }
             "input_audio_buffer.committed" -> if (!state.value.muted) {
                 turns.confirmedSpeech(event.optString("item_id"))?.let { reply ->
@@ -236,7 +280,7 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
             .also { it.resume(0) }
         source.startRecording()
         check(source.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-        mutableState.value = CallState(status = "可以开始说话", live = true)
+        mutableState.value = CallState(status = "你可以开始说话", phase = CallPhase.LISTENING, live = true)
         worker.post(pump)
     }
 
@@ -249,12 +293,14 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
                 check(count >= 0)
                 if (count > 0) {
                     archivedPcm?.append(samples, count)
-                    val data = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
-                    data.asShortBuffer().put(samples, 0, count)
-                    val connection = checkNotNull(socket)
-                    check(connection.queueSize() < SAMPLE_RATE * 3L * 3)
-                    send(JSONObject().put("type", "input_audio_buffer.append")
-                        .put("audio", Base64.encodeToString(data.array(), Base64.NO_WRAP)))
+                    val connection = socket
+                    if (!reconnecting && connection != null) {
+                        val data = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+                        data.asShortBuffer().put(samples, 0, count)
+                        check(connection.queueSize() < SAMPLE_RATE * 3L * 3)
+                        send(JSONObject().put("type", "input_audio_buffer.append")
+                            .put("audio", Base64.encodeToString(data.array(), Base64.NO_WRAP)))
+                    }
                 }
                 turns.head?.let { reply ->
                     reply.audio.firstOrNull()?.let { packet ->
@@ -294,10 +340,12 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
         refreshReply()
     }
 
-    private fun refreshReply(idle: String = "可以继续说话") {
+    private fun refreshReply(idle: String = "你可以问我") {
+        val replying = turns.active
         mutableState.value = mutableState.value.copy(
-            speaking = turns.active, draft = turns.head?.text.orEmpty(),
-            status = if (turns.active) "伴侣在回答" else idle,
+            speaking = replying, draft = turns.head?.text.orEmpty(),
+            status = if (replying) "说话或点击打断" else idle,
+            phase = if (replying) CallPhase.ANSWERING else CallPhase.LISTENING,
         )
     }
 
@@ -311,6 +359,7 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
     private fun finish(reason: String? = null) {
         if (closed) return
         closed = true
+        reconnecting = false
         worker.removeCallbacksAndMessages(null)
         socket?.close(1000, null)
         runCatching { mic?.stop() }
@@ -333,7 +382,8 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
         val finalReason = if (replySaved && audioSaved) reason else "会话保存不完整，请检查设备存储。"
         runCatching { archive?.state(id, if (finalReason == null) "complete" else "interrupted", finalReason) }
         mutableState.value = mutableState.value.copy(
-            status = finalReason ?: "语音会话已结束", live = false, speaking = false, ended = true,
+            status = finalReason ?: "当前通话已结束", live = false, speaking = false,
+            ended = true, phase = CallPhase.ENDED,
         )
         thread.quitSafely()
     }
@@ -341,5 +391,7 @@ internal class BailianCall(context: Context, settings: BailianSettings) {
     companion object {
         private const val OUTPUT_RATE = 24_000
         private const val CANCEL_CONFIRMATION_MS = 1_500L
+        private const val MAX_RECONNECT = 2
+        private const val RECONNECT_DELAY_MS = 900L
     }
 }
