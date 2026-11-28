@@ -6,6 +6,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -28,6 +35,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -41,6 +49,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -56,8 +65,11 @@ import app.abrain.recording.RecordingService
 import app.abrain.recording.SAMPLE_RATE
 import app.abrain.recording.duration
 import app.abrain.ui.ABrainTheme
+import app.abrain.ui.EaseOutStrong
 import app.abrain.ui.GlassBackdrop
 import app.abrain.ui.GlassPanel
+import app.abrain.ui.Motion
+import app.abrain.ui.motionDuration
 import app.abrain.ui.ListeningOrb
 import app.abrain.ui.Mark
 import app.abrain.ui.MarkTile
@@ -177,20 +189,33 @@ class MainActivity : ComponentActivity() {
                         Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
                             when (page) {
                                 1 -> MemoryScreen(modelSettings, onClose = { page = 0 }, onConfigure = { page = 2 })
-                                2 -> if (showModelSettings) {
-                                    SettingsScreen(modelSettings, settingsNotice, settingsBusy,
-                                        ::saveModelSettings) { showModelSettings = false }
-                                } else {
-                                    SettingsHomeScreen(
-                                        themeMode = themeMode,
-                                        onThemeMode = { mode ->
-                                            themeMode = mode
-                                            themeStore.save(mode)
-                                            applySystemBars(mode)
+                                2 -> {
+                                    val duration = motionDuration(Motion.EnterMs)
+                                    AnimatedContent(
+                                        targetState = showModelSettings,
+                                        transitionSpec = {
+                                            val enter = fadeIn(animationSpec = tween(duration, easing = EaseOutStrong)) +
+                                                scaleIn(initialScale = 0.97f, animationSpec = tween(duration, easing = EaseOutStrong))
+                                            enter togetherWith fadeOut(animationSpec = tween(duration, easing = EaseOutStrong))
                                         },
-                                        modelConfigured = modelSettings.configured,
-                                        onOpenModelSettings = { showModelSettings = true },
-                                    )
+                                        label = "settings-navigation",
+                                    ) { detail ->
+                                        if (detail) {
+                                            SettingsScreen(modelSettings, settingsNotice, settingsBusy,
+                                                ::saveModelSettings) { showModelSettings = false }
+                                        } else {
+                                            SettingsHomeScreen(
+                                                themeMode = themeMode,
+                                                onThemeMode = { mode ->
+                                                    themeMode = mode
+                                                    themeStore.save(mode)
+                                                    applySystemBars(mode)
+                                                },
+                                                modelConfigured = modelSettings.configured,
+                                                onOpenModelSettings = { showModelSettings = true },
+                                            )
+                                        }
+                                    }
                                 }
                                 else -> ListeningScreen(status, archive, currentPlayback, alert)
                             }
@@ -237,9 +262,24 @@ class MainActivity : ComponentActivity() {
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    items(archive, key = { it.session.id }) { row ->
+                    itemsIndexed(archive, key = { _, row -> row.session.id }) { index, row ->
                         val active = player?.takeIf { it.sessionId == row.session.id }
-                        GlassPanel(Modifier.fillMaxWidth()) {
+                        // 列表错峰进入：只动 opacity/translationY，走 GPU 合成，不触发布局。
+                        val appear by animateFloatAsState(
+                            targetValue = 1f,
+                            animationSpec = tween(
+                                durationMillis = motionDuration(Motion.EnterMs),
+                                delayMillis = (index.coerceAtMost(5) * Motion.StaggerMs).let {
+                                    if (motionDuration(Motion.EnterMs) <= Motion.ReducedEnterMs) 0 else it
+                                },
+                                easing = EaseOutStrong,
+                            ),
+                            label = "archive-entry",
+                        )
+                        GlassPanel(Modifier.fillMaxWidth().graphicsLayer {
+                            alpha = appear
+                            translationY = (1f - appear) * 8.dp.toPx()
+                        }) {
                             Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 val status = when (row.session.status) {
                                     "interrupted" -> row.session.reason ?: "录音已中断"

@@ -1,11 +1,18 @@
 package app.abrain.voice
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -44,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,8 +85,11 @@ import app.abrain.ui.GlassBackdrop
 import app.abrain.ui.GlassDialog
 import app.abrain.ui.GlassPanel
 import app.abrain.ui.ListeningOrb
+import app.abrain.ui.EaseOutStrong
 import app.abrain.ui.Mark
+import app.abrain.ui.Motion
 import app.abrain.ui.StatusChip
+import app.abrain.ui.motionDuration
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -142,9 +153,17 @@ internal fun VoiceScreen(
                         state.muted -> "麦克风已静音"
                         else -> state.status
                     }
-                    Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                    key(status) {
+                        val statusAlpha by animateFloatAsState(
+                            targetValue = 1f,
+                            animationSpec = tween(motionDuration(Motion.EnterMs), easing = EaseOutStrong),
+                            label = "call-status",
+                        )
+                        Text(status, Modifier.graphicsLayer { alpha = statusAlpha }
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                    }
                     state?.phase?.let { phase ->
                         StatusChip(when (phase) {
                             CallPhase.CONNECTING -> "连接中"
@@ -178,10 +197,23 @@ internal fun VoiceScreen(
                     }
                 }
                 // 唯一互斥点：人像与字幕框二选一，绝不同时展示。
+                // 切换用 crossfade + 微缩放（只动 transform/opacity，高刷下走 GPU 合成）。
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    when (displayMode) {
-                        CallDisplayMode.PORTRAIT -> CallPortrait(state, compact)
-                        CallDisplayMode.SUBTITLES -> if (state != null) CallSubtitleStage(state) else Unit
+                    val duration = motionDuration(Motion.EnterMs)
+                    AnimatedContent(
+                        targetState = displayMode,
+                        transitionSpec = {
+                            val enter = fadeIn(animationSpec = tween(duration, easing = EaseOutStrong)) +
+                                scaleIn(initialScale = 0.97f, animationSpec = tween(duration, easing = EaseOutStrong))
+                            val exit: ExitTransition = fadeOut(animationSpec = tween(duration, easing = EaseOutStrong))
+                            enter togetherWith exit
+                        },
+                        label = "call-display-mode",
+                    ) { mode ->
+                        when (mode) {
+                            CallDisplayMode.PORTRAIT -> CallPortrait(state, compact)
+                            CallDisplayMode.SUBTITLES -> if (state != null) CallSubtitleStage(state) else Unit
+                        }
                     }
                 }
                 Column(
