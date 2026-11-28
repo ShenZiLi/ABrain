@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="launcher_portrait_background">#BDD0F5</color>
+    <color name="launch_window_background">#F5FAFD</color>
+    <style name="ABrainTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/launch_window_background</item>
+        <item name="android:windowSplashScreenBackground">@color/launch_window_background</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/launcher_portrait_background</item>
+    </style>
+</resources>

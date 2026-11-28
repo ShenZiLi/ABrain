@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The system expands adaptive layers beyond the icon mask. Keep the portrait just larger than the visible mask. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:inset="15%">
+    <bitmap
+        android:gravity="fill"
+        android:src="@mipmap/ic_launcher" />
+</inset>
