@@ -70,7 +70,7 @@ async def model_json(settings, instructions, input_data):
             url,
             headers={"Authorization": f"Bearer {settings.api_key}"},
             json={
-                "model": os.getenv("DASHSCOPE_MEMORY_MODEL", "qwen-plus"),
+                "model": os.getenv("DASHSCOPE_MEMORY_MODEL", "qwen3.8-flash"),
                 "enable_thinking": False,
                 "response_format": {"type": "json_object"},
                 "messages": [

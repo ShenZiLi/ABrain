@@ -17,25 +17,25 @@ import org.json.JSONObject
 internal val bailianHttp = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
     .pingInterval(20, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).build()
 
-internal fun bailianRequest(model: BailianModel, key: String): Request =
-    Request.Builder().url(model.endpoint).header("Authorization", "Bearer $key").build()
+internal fun bailianRequest(settings: BailianSettings): Request =
+    Request.Builder().url("wss://${settings.host}/api-ws/v1/realtime?model=$BAILIAN_VOICE_MODEL")
+        .header("Authorization", "Bearer ${settings.apiKey}").build()
 
 internal fun bailianSessionUpdate(): JSONObject =
     JSONObject().put("type", "session.update").put(
         "session", JSONObject()
             .put("modalities", JSONArray(listOf("text", "audio")))
-            .put("voice", "Tina")
-            .put("input_audio_format", "pcm")
-            .put("output_audio_format", "pcm")
+            .put("audio", JSONObject().put("output", JSONObject().put("voice", "Tina")))
             .put("input_audio_transcription", JSONObject().put("model", "qwen3-asr-flash-realtime"))
-            .put("turn_detection", JSONObject().put("type", "server_vad").put("silence_duration_ms", 700))
+            .put("turn_detection", JSONObject().put("type", "semantic_vad")
+                .put("threshold", 0.6).put("silence_duration_ms", 900))
             .put("instructions", "你是 ABrain，一位说中文的 AI 伴侣。自然、简洁地回答。没有依据时说明不确定。"),
     )
 
 internal fun bailianFailure(code: Int?): String = when (code) {
     401, 403 -> "百炼拒绝连接，请检查 API Key、地域和模型权限。"
     429 -> "百炼请求频率过高，请稍后再试。"
-    else -> "无法连接阿里云百炼，请检查网络。"
+    else -> "无法连接阿里百炼，请检查网络。"
 }
 
 internal suspend fun testBailian(settings: BailianSettings) {
@@ -47,7 +47,7 @@ internal suspend fun testBailian(settings: BailianSettings) {
                     if (result.isActive) result.resumeWithException(IllegalStateException(message))
                 }
                 val ws = bailianHttp.newWebSocket(
-                    bailianRequest(checkNotNull(settings.model), settings.apiKey),
+                    bailianRequest(settings),
                     object : WebSocketListener() {
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             if (!result.isActive) return

@@ -14,20 +14,25 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONObject
 
-internal enum class BailianModel(val title: String, val id: String) {
-    FLASH("Qwen 3.5 Omni Flash", "qwen3.5-omni-flash-realtime"),
-    PLUS("Qwen 3.5 Omni Plus", "qwen3.5-omni-plus-realtime");
-
-    val endpoint get() = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=$id"
-}
+internal const val BAILIAN_VOICE_MODEL = "qwen3.8-omni-flash-realtime"
+internal const val BAILIAN_MEMORY_MODEL = "qwen3.8-flash"
 
 private val keyPattern = Regex("[A-Za-z0-9_-]{16,256}")
 
 internal fun validBailianKey(key: String): Boolean =
     (key.startsWith("sk-") || key.startsWith("st-")) && key.matches(keyPattern)
 
-internal class BailianSettings(val enabled: Boolean = false, val apiKey: String = "", val model: BailianModel? = null) {
-    val configured get() = enabled && model != null && validBailianKey(apiKey)
+internal fun validBailianWorkspace(workspace: String): Boolean =
+    workspace.matches(Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"))
+
+internal class BailianSettings(val enabled: Boolean = true, val apiKey: String = "", val workspace: String = "") {
+    val configured get() = enabled && validBailianKey(apiKey) && validBailianWorkspace(workspace)
+
+    val host: String
+        get() {
+            require(validBailianWorkspace(workspace)) { "请输入有效的百炼业务空间 ID。" }
+            return "$workspace.cn-beijing.maas.aliyuncs.com"
+        }
 }
 
 internal class BailianSettingsStore(context: Context) {
@@ -42,17 +47,23 @@ internal class BailianSettingsStore(context: Context) {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, deviceKey(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
             val data = JSONObject(cipher.doFinal(bytes, 12, bytes.size - 12).decodeToString())
-            val model = BailianModel.entries.find { it.id == data.optString("model") }
-            BailianSettings(data.getBoolean("enabled"), data.getString("key"), model)
+            BailianSettings(data.getBoolean("enabled"), data.getString("key"), data.optString("workspace"))
         } catch (_: FileNotFoundException) {
             null
         }
         if (!BuildConfig.DEBUG || !bootstrap.isFile) return saved ?: BailianSettings()
         try {
-            if (saved != null || bootstrap.length() > 512) return saved ?: BailianSettings()
-            val key = bootstrap.readText().trim()
-            if (!validBailianKey(key)) return BailianSettings()
-            return BailianSettings(apiKey = key).also(::save)
+            val previous = saved ?: BailianSettings()
+            if (bootstrap.length() > 512) return previous
+            val content = bootstrap.readText().trim()
+            val provisioned = runCatching { JSONObject(content) }.getOrNull()
+            val key = saved?.apiKey ?: (provisioned?.optString("key") ?: content)
+                .takeIf(::validBailianKey).orEmpty()
+            val workspace = previous.workspace.ifEmpty {
+                provisioned?.optString("workspace")?.takeIf(::validBailianWorkspace).orEmpty()
+            }
+            if (key == previous.apiKey && workspace == previous.workspace) return previous
+            return BailianSettings(previous.enabled, key, workspace).also(::save)
         } finally {
             bootstrap.delete()
         }
@@ -61,10 +72,11 @@ internal class BailianSettingsStore(context: Context) {
     @Synchronized
     fun save(settings: BailianSettings) {
         require(settings.apiKey.isEmpty() || validBailianKey(settings.apiKey))
+        require(settings.workspace.isEmpty() || validBailianWorkspace(settings.workspace))
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, deviceKey())
         val json = JSONObject().put("enabled", settings.enabled).put("key", settings.apiKey)
-            .put("model", settings.model?.id.orEmpty())
+            .put("workspace", settings.workspace)
         val bytes = cipher.iv + cipher.doFinal(json.toString().encodeToByteArray())
         val stream = encrypted.startWrite()
         try {

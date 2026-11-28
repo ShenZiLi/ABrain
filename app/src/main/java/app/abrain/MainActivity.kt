@@ -67,7 +67,7 @@ import app.abrain.ui.StatusChip
 import app.abrain.voice.BailianCall
 import app.abrain.voice.BailianSettings
 import app.abrain.voice.BailianSettingsStore
-import app.abrain.voice.VoiceDialog
+import app.abrain.voice.VoiceScreen
 import app.abrain.voice.VoiceTranscript
 import app.abrain.voice.testBailian
 import java.text.DateFormat
@@ -107,7 +107,7 @@ class MainActivity : ComponentActivity() {
         val pending = pendingVoice
         pendingVoice = null
         if (granted && pending != null && showVoice) startVoice(pending)
-        else voicePermissionError = !granted
+        else if (showVoice && pending != null) voicePermissionError = !granted
     }
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -146,44 +146,38 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             ABrainTheme {
-                val status by RecordingService.state.collectAsState()
-                val archive by sessions.collectAsState()
-                val currentPlayback by playback.collectAsState()
-                val alert by message.collectAsState()
-                BackHandler(enabled = page == 2) { page = 0 }
-                Scaffold(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    bottomBar = {
-                        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
-                            Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center) {
-                                Box(Modifier.widthIn(max = 540.dp)) {
-                                    SegmentedChoice(listOf("首页", "分身记忆", "设置"), page) { page = it }
+                if (showVoice) {
+                    VoiceScreen(voiceCall, voicePermissionError, ::retryVoice, ::closeVoice)
+                } else {
+                    val status by RecordingService.state.collectAsState()
+                    val archive by sessions.collectAsState()
+                    val currentPlayback by playback.collectAsState()
+                    val alert by message.collectAsState()
+                    BackHandler(enabled = page == 2) { page = 0 }
+                    Scaffold(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        bottomBar = {
+                            Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+                                Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center) {
+                                    Box(Modifier.widthIn(max = 540.dp)) {
+                                        SegmentedChoice(listOf("首页", "分身记忆", "设置"), page) { page = it }
+                                    }
                                 }
                             }
-                        }
-                    },
-                ) { insets ->
-                    Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
-                        when (page) {
-                            1 -> MemoryScreen(onClose = { page = 0 })
-                            2 -> SettingsScreen(modelSettings, settingsNotice, settingsBusy, ::saveModelSettings)
-                            else -> ListeningScreen(status, archive, currentPlayback, alert)
+                        },
+                    ) { insets ->
+                        Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+                            when (page) {
+                                1 -> MemoryScreen(modelSettings, onClose = { page = 0 }, onConfigure = { page = 2 })
+                                2 -> SettingsScreen(modelSettings, settingsNotice, settingsBusy, ::saveModelSettings)
+                                else -> ListeningScreen(status, archive, currentPlayback, alert)
+                            }
                         }
                     }
+                    transcript?.let { VoiceTranscript(it) { transcript = null } }
                 }
-                if (showVoice) {
-                    VoiceDialog(
-                        voiceCall,
-                        voicePermissionError,
-                        onClose = {
-                            showVoice = false
-                            voiceCall?.stop()
-                        },
-                    )
-                }
-                transcript?.let { VoiceTranscript(it) { transcript = null } }
             }
         }
     }
@@ -381,21 +375,48 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestVoice() {
-        if (openingVoice || settingsBusy) return
+        if (openingVoice || settingsBusy || voiceCall?.state?.value?.ended == false ||
+            RecordingService.state.value.id != null) return
         if (!modelSettings.configured) {
-            settingsNotice = "请开启阿里云百炼、选择实时语音模型并保存设置。"
+            settingsNotice = "请选择阿里百炼，填写业务空间 ID 和 API Key 后保存。"
             page = 2
             return
         }
         voicePermissionError = false
         voiceCall = null
         showVoice = true
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        prepareVoice()
+    }
+
+    private fun retryVoice() {
+        if (!showVoice || openingVoice || voiceCall?.state?.value?.ended == false) return
+        if (voicePermissionError && !hasPermission(Manifest.permission.RECORD_AUDIO) &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+        ) {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.fromParts("package", packageName, null)))
+            return
+        }
+        voiceCall = null
+        voicePermissionError = false
+        prepareVoice()
+    }
+
+    private fun prepareVoice() {
         val settings = modelSettings
         if (hasPermission(Manifest.permission.RECORD_AUDIO)) startVoice(settings)
         else {
             pendingVoice = settings
             voicePermissions.launch(Manifest.permission.RECORD_AUDIO)
         }
+    }
+
+    private fun closeVoice() {
+        showVoice = false
+        pendingVoice = null
+        voiceCall?.stop()
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun startVoice(settings: BailianSettings) {
@@ -405,7 +426,7 @@ class MainActivity : ComponentActivity() {
             try {
                 playJob?.cancelAndJoin()
                 if (showVoice && RecordingService.state.value.id == null) {
-                    voiceCall = BailianCall(this@MainActivity, checkNotNull(settings.model), settings.apiKey)
+                    voiceCall = BailianCall(this@MainActivity, settings)
                 }
             } finally {
                 openingVoice = false
@@ -458,11 +479,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         stopPlayback()
-        voiceCall?.stop()
+        if (showVoice && pendingVoice == null && !voicePermissionError) closeVoice()
         super.onStop()
     }
 
     override fun onDestroy() {
+        voiceCall?.stop()
         scope.cancel()
         super.onDestroy()
     }

@@ -46,7 +46,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.abrain.archive.ArchiveRepository
 import app.abrain.ui.GlassBackdrop
@@ -57,7 +56,7 @@ import app.abrain.ui.Mark
 import app.abrain.ui.MarkTile
 import app.abrain.ui.SegmentedChoice
 import app.abrain.ui.StatusChip
-import app.abrain.voice.validGateway
+import app.abrain.voice.BailianSettings
 import java.nio.ByteBuffer
 import java.time.LocalDate
 import java.util.UUID
@@ -69,7 +68,7 @@ import kotlinx.coroutines.withContext
 private const val IMPORT_BYTES = 128 * 1024
 
 @Composable
-internal fun MemoryScreen(onClose: () -> Unit) {
+internal fun MemoryScreen(modelSettings: BailianSettings, onClose: () -> Unit, onConfigure: () -> Unit) {
     val context = LocalContext.current
     var repository by remember { mutableStateOf<MemoryRepository?>(null) }
     var error by remember { mutableStateOf(false) }
@@ -90,13 +89,15 @@ internal fun MemoryScreen(onClose: () -> Unit) {
                 Text(if (error) "无法打开记忆档案。" else "正在读取记忆档案")
             }
         } else {
-            MemoryWorkspace(store, onClose)
+            MemoryWorkspace(store, modelSettings, onClose, onConfigure)
         }
     }
 }
 
 @Composable
-private fun MemoryWorkspace(store: MemoryRepository, onClose: () -> Unit) {
+private fun MemoryWorkspace(
+    store: MemoryRepository, modelSettings: BailianSettings, onClose: () -> Unit, onConfigure: () -> Unit,
+) {
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
     val sources by store.sources.collectAsState(initial = emptyList())
@@ -115,9 +116,7 @@ private fun MemoryWorkspace(store: MemoryRepository, onClose: () -> Unit) {
     var preview by remember { mutableStateOf<Preview?>(null) }
     var targetExport by remember { mutableStateOf<Preview?>(null) }
     var draft by remember { mutableStateOf<MemoryDraft?>(null) }
-    var configureGateway by remember { mutableStateOf(false) }
-    var endpoint by remember { mutableStateOf("") }
-    var token by remember { mutableStateOf("") }
+    var confirmExtraction by remember { mutableStateOf(false) }
     val dimensions = allDimensions.filter { it.profile == profile }
     val dimension = dimensions.firstOrNull { it.id == dimensionId } ?: dimensions.firstOrNull()
 
@@ -133,7 +132,7 @@ private fun MemoryWorkspace(store: MemoryRepository, onClose: () -> Unit) {
                 message = when (failure) {
                     is IllegalArgumentException, is IllegalStateException -> failure.message ?: "操作失败。"
                     is android.database.sqlite.SQLiteConstraintException -> "同一个分身中已有同名维度。"
-                    else -> "操作失败，请检查文件、设备存储或网关连接。"
+                    else -> "操作失败，请检查文件、设备存储或百炼连接。"
                 }
             } finally {
                 busy = false
@@ -269,7 +268,7 @@ private fun MemoryWorkspace(store: MemoryRepository, onClose: () -> Unit) {
                                 TextButton(onClick = { tab = 0 }) { Text("选择资料") }
                             }
                             if (DAILY in listOf(dimension.mode, dimension.rulesMode)) Muted("每次请选择同一天的资料。")
-                            Button(onClick = { configureGateway = true }, enabled = selected.isNotEmpty() && !busy,
+                            Button(onClick = { confirmExtraction = true }, enabled = selected.isNotEmpty() && !busy,
                                 modifier = Modifier.fillMaxWidth()) { Text("通过百炼生成草稿") }
                         }
                     }
@@ -318,14 +317,12 @@ private fun MemoryWorkspace(store: MemoryRepository, onClose: () -> Unit) {
                 editing = null
                 dimensionId = updated.id
             }
-        }, suggest = { current, intent, host, secret, use ->
-            endpoint = host
-            token = secret
+        }, suggest = { current, intent, use ->
             work {
-                val suggested = withContext(Dispatchers.IO) { suggestCriteria(host, secret, current, intent) }
+                val suggested = withContext(Dispatchers.IO) { suggestCriteria(modelSettings, current, intent) }
                 use(suggested)
             }
-        }, endpoint = endpoint, token = token)
+        }, configured = modelSettings.configured, onConfigure = onConfigure)
     }
     pendingImport?.let { (title, raw) ->
         ImportDetails(title, onClose = { pendingImport = null }, onSave = { name, day ->
@@ -336,16 +333,14 @@ private fun MemoryWorkspace(store: MemoryRepository, onClose: () -> Unit) {
             }
         })
     }
-    if (configureGateway && dimension != null) {
-        MemoryGateway(endpoint, token, onClose = { configureGateway = false }, onConfirm = { host, secret ->
-            endpoint = host
-            token = secret
-            configureGateway = false
+    if (confirmExtraction && dimension != null) {
+        MemoryConsent(modelSettings.configured, onConfigure, onClose = { confirmExtraction = false }, onConfirm = {
+            confirmExtraction = false
             val refs = selected.toSet()
             work {
                 draft = withContext(Dispatchers.IO) {
                     val input = store.prepare(dimension, refs)
-                    extractMemory(host, secret, input)
+                    extractMemory(modelSettings, input)
                 }
             }
         })
@@ -461,9 +456,9 @@ private fun EditDimension(
     busy: Boolean,
     onClose: () -> Unit,
     onSave: (MemoryDimension) -> Unit,
-    suggest: (MemoryDimension, String, String, String, (String) -> Unit) -> Unit,
-    endpoint: String,
-    token: String,
+    suggest: (MemoryDimension, String, (String) -> Unit) -> Unit,
+    configured: Boolean,
+    onConfigure: () -> Unit,
 ) {
     var name by remember(entry.id) { mutableStateOf(entry.name) }
     var criteria by remember(entry.id) { mutableStateOf(entry.criteria) }
@@ -471,7 +466,7 @@ private fun EditDimension(
     var rulesMode by remember(entry.id) { mutableStateOf(entry.rulesMode) }
     var intent by remember(entry.id) { mutableStateOf("") }
     var aiFields by remember(entry.id) { mutableStateOf(false) }
-    var askGateway by remember(entry.id) { mutableStateOf(false) }
+    var confirmCriteria by remember(entry.id) { mutableStateOf(false) }
     val draft = entry.copy(name = name.trim(), criteria = criteria.trim(), mode = mode, rulesMode = rulesMode)
     val ready = name.isNotBlank() && mode.isNotBlank() && rulesMode.isNotBlank()
     MemoryDialog("维度设置", onClose) {
@@ -482,7 +477,7 @@ private fun EditDimension(
         TextButton(onClick = { aiFields = !aiFields }) { Text("用 AI 起草提示词") }
         if (aiFields) {
             GlassField(intent, { intent = it.take(3000) }, label = { Text("你希望关注什么") }, minLines = 2)
-            OutlinedButton(onClick = { askGateway = true }, enabled = ready && intent.isNotBlank() && !busy) {
+            OutlinedButton(onClick = { confirmCriteria = true }, enabled = ready && intent.isNotBlank() && !busy) {
                 Text("起草提示词")
             }
         }
@@ -491,13 +486,13 @@ private fun EditDimension(
             Text("保存设置")
         }
     }
-    if (askGateway) {
-        MemoryGateway(
-            endpoint, token, onClose = { askGateway = false },
+    if (confirmCriteria) {
+        MemoryConsent(
+            configured, onConfigure, onClose = { confirmCriteria = false },
             consent = "仅发送你填写的维度、更新方式和提炼意图。草稿由你编辑并保存。",
-            onConfirm = { host, secret ->
-                askGateway = false
-                suggest(draft, intent.trim(), host, secret) { criteria = it }
+            onConfirm = {
+                confirmCriteria = false
+                suggest(draft, intent.trim()) { criteria = it }
             },
         )
     }
@@ -524,22 +519,21 @@ private fun ImportDetails(initialTitle: String, onClose: () -> Unit, onSave: (St
 }
 
 @Composable
-private fun MemoryGateway(
-    previousEndpoint: String,
-    previousToken: String,
+private fun MemoryConsent(
+    configured: Boolean,
+    onConfigure: () -> Unit,
     onClose: () -> Unit,
     consent: String = "将发送本次选中的原文和该维度已有的提炼文档。你确认草稿后才会生成新版本。",
-    onConfirm: (String, String) -> Unit,
+    onConfirm: () -> Unit,
 ) {
-    var url by remember { mutableStateOf(previousEndpoint) }
-    var token by remember { mutableStateOf(previousToken) }
     MemoryDialog("百炼提炼", onClose) {
-        GlassField(url, { url = it }, label = { Text("实时语音网关地址") }, singleLine = true)
-        GlassField(token, { token = it }, label = { Text("网关访问令牌") }, singleLine = true,
-            visualTransformation = PasswordVisualTransformation())
-        Text(consent)
-        Button(onClick = { onConfirm(url.trim(), token.trim()) }, enabled = validGateway(url.trim()) &&
-            token.trim().matches(Regex("[A-Za-z0-9_-]{32,128}"))) { Text("发送并生成草稿") }
+        if (configured) {
+            Text(consent)
+            Button(onClick = onConfirm) { Text("发送并生成草稿") }
+        } else {
+            Text("请先在设置中选择阿里百炼并保存。")
+            Button(onClick = onConfigure) { Text("前往设置") }
+        }
     }
 }
 

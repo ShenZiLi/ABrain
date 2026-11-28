@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 APK = ROOT / "app/build/outputs/apk/debug/app-debug.apk"
 KEY_CACHE = ROOT / ".abrain-local/bailian.dpapi"
+WORKSPACE_CACHE = ROOT / ".abrain-local/bailian-workspace"
 PACKAGE = "app.abrain"
 
 
@@ -57,9 +59,6 @@ def main():
         parser.error("The local credential uses Windows DPAPI.")
     if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}", args.device):
         parser.error("Use the wireless ADB IPv4 address and debug port.")
-    if not KEY_CACHE.is_file():
-        parser.error("The Windows user has no ABrain key cache.")
-
     sdk = Path(os.environ.get("ANDROID_HOME") or Path(os.environ["LOCALAPPDATA"]) / "Android/Sdk")
     sdk_adb = sdk / "platform-tools/adb.exe"
     adb = str(sdk_adb) if sdk_adb.is_file() else shutil.which("adb")
@@ -69,23 +68,33 @@ def main():
     if not args.provision_only:
         subprocess.run([*command, "install", "-r", str(APK)], check=True)
     saved = subprocess.run([*command, "shell", "run-as", PACKAGE, "test", "-s", "no_backup/model-service.v1"], timeout=15)
-    if saved.returncode == 0:
+    seed = {}
+    if WORKSPACE_CACHE.is_file():
+        workspace = WORKSPACE_CACHE.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", workspace):
+            parser.error("Invalid Bailian workspace ID in the local cache.")
+        seed["workspace"] = workspace
+    if saved.returncode != 0:
+        if not KEY_CACHE.is_file():
+            parser.error("The Windows user has no ABrain key cache.")
+        seed["key"] = load_local_key().decode("ascii")
+    if not seed:
         print("The existing Bailian settings were kept.")
         return
-    key = load_local_key()
+    payload = json.dumps(seed).encode("ascii")
     stage = f"run-as {PACKAGE} sh -c 'umask 077; mkdir -p files && cat > files/.bailian-bootstrap.tmp'"
     publish = (
-        f"run-as {PACKAGE} sh -c 'test \"$(wc -c < files/.bailian-bootstrap.tmp)\" -eq {len(key)} && "
+        f"run-as {PACKAGE} sh -c 'test \"$(wc -c < files/.bailian-bootstrap.tmp)\" -eq {len(payload)} && "
         "mv files/.bailian-bootstrap.tmp files/.bailian-bootstrap'"
     )
     # Pipe the key to the app sandbox. The process arguments and output carry no credential.
     try:
-        subprocess.run([*command, "shell", "-T", stage], input=key, check=True, timeout=15)
+        subprocess.run([*command, "shell", "-T", stage], input=payload, check=True, timeout=15)
         subprocess.run([*command, "shell", publish], check=True, timeout=15)
     finally:
         subprocess.run([*command, "shell", "run-as", PACKAGE, "rm", "-f", "files/.bailian-bootstrap.tmp"], timeout=15)
     subprocess.run([*command, "shell", "am", "force-stop", PACKAGE], check=True)
-    print("Local Bailian credential is ready for the next launch.")
+    print("Local Bailian settings are ready for the next launch.")
 
 
 if __name__ == "__main__":
