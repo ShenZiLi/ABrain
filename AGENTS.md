@@ -1,5 +1,9 @@
 # ABrain 项目规范
 
+## Trellis 工作流
+
+- 任务流程参见 [Trellis 工作流](.trellis/workflow.md)。项目规范和产品设计记录分别沿用本文件与 `docs/superpowers/specs/`。
+
 ## 设计记录
 
 - 每次设计讨论、方案调整或设计决策都要同步写入 Markdown。新主题在 `docs/superpowers/specs/` 新建记录，已有主题更新对应文档。
