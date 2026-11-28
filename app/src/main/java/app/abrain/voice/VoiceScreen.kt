@@ -1,8 +1,14 @@
 package app.abrain.voice
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -12,7 +18,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -22,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
@@ -43,9 +52,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -57,6 +71,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import app.abrain.ui.GlassBackdrop
 import app.abrain.ui.GlassDialog
 import app.abrain.ui.GlassPanel
@@ -76,7 +92,7 @@ internal fun VoiceScreen(
     onClose: () -> Unit,
 ) {
     val state = call?.state?.collectAsState()?.value
-    var subtitles by rememberSaveable { mutableStateOf(true) }
+    var displayMode by rememberSaveable { mutableStateOf(CallDisplayMode.Default) }
     var confirmHangup by rememberSaveable { mutableStateOf(false) }
     var exitArmed by remember { mutableStateOf(false) }
     var localHint by rememberSaveable { mutableStateOf<String?>(null) }
@@ -112,18 +128,13 @@ internal fun VoiceScreen(
                 ) {
                     Text("实时通话", Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                    TextButton(onClick = { subtitles = !subtitles }) {
-                        Text(if (subtitles) "隐藏字幕" else "显示字幕")
-                    }
+                    SubtitleToggle(displayMode) { displayMode = displayMode.toggle() }
                 }
                 Column(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp),
                 ) {
-                    val active = state?.live == true && !state.ended
-                    val listening = active && state.phase == CallPhase.LISTENING && !state.muted
-                    ListeningOrb(state?.speaking == true || listening, if (compact) 84.dp else 132.dp)
                     val status = when {
                         permissionError -> "请开启麦克风权限后开始对话。"
                         state == null -> "连接中..."
@@ -166,8 +177,12 @@ internal fun VoiceScreen(
                         }
                     }
                 }
+                // 唯一互斥点：人像与字幕框二选一，绝不同时展示。
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    if (subtitles && state != null) CallTranscript(state)
+                    when (displayMode) {
+                        CallDisplayMode.PORTRAIT -> CallPortrait(state, compact)
+                        CallDisplayMode.SUBTITLES -> if (state != null) CallSubtitleStage(state) else Unit
+                    }
                 }
                 Column(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
@@ -199,6 +214,112 @@ internal fun VoiceScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SubtitleToggle(mode: CallDisplayMode, onClick: () -> Unit) {
+    val label = if (mode.showsSubtitles) "关闭字幕" else "显示字幕"
+    val palette = MaterialTheme.colorScheme
+    FilledIconButton(
+        onClick = onClick,
+        modifier = Modifier.size(48.dp).semantics { contentDescription = label },
+        colors = IconButtonDefaults.filledIconButtonColors(
+            containerColor = palette.surfaceContainer, contentColor = palette.primary,
+        ),
+    ) {
+        val ink = LocalContentColor.current
+        Canvas(Modifier.size(24.dp)) {
+            val w = size.width
+            drawRoundRect(
+                ink, Offset(w * 0.06f, w * 0.22f), Size(w * 0.88f, w * 0.56f),
+                CornerRadius(w * 0.14f), style = Stroke(1.7f),
+            )
+            drawLine(ink, Offset(w * 0.20f, w * 0.43f), Offset(w * 0.80f, w * 0.43f), 1.5f)
+            drawLine(ink, Offset(w * 0.20f, w * 0.61f), Offset(w * 0.58f, w * 0.61f), 1.5f)
+            if (!mode.showsSubtitles) {
+                drawLine(ink, Offset(w * 0.10f, w * 0.90f), Offset(w * 0.90f, w * 0.10f), 1.7f, StrokeCap.Round)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallPortrait(state: CallState?, compact: Boolean) {
+    val palette = MaterialTheme.colorScheme
+    val speaking = state?.speaking == true
+    val listening = state?.live == true && !state.ended &&
+        state.phase == CallPhase.LISTENING && !state.muted
+    val active = speaking || listening
+    val diameter = if (compact) 148.dp else 220.dp
+    val orbDiameter = if (compact) 72.dp else 96.dp
+
+    Column(
+        Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Box(Modifier.size(diameter), contentAlignment = Alignment.Center) {
+            val breath = if (active) {
+                val transition = rememberInfiniteTransition(label = "portrait")
+                transition.animateFloat(
+                    initialValue = 0.88f, targetValue = 1f,
+                    animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+                    label = "breath",
+                ).value
+            } else 1f
+            Canvas(Modifier.size(diameter * breath)) {
+                drawCircle(
+                    Brush.radialGradient(listOf(palette.primary.copy(alpha = 0.18f), Color.Transparent)),
+                    radius = size.minDimension / 2,
+                )
+            }
+            Box(
+                Modifier.size(diameter)
+                    .shadow(10.dp, CircleShape, ambientColor = palette.primary.copy(alpha = 0.18f))
+                    .clip(CircleShape)
+                    .background(Brush.linearGradient(listOf(Color.White, palette.surfaceContainerHigh)))
+                    .border(1.dp, Color.White, CircleShape)
+                    .semantics { contentDescription = if (speaking) "伴侣头像，正在回答" else "伴侣头像" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(Modifier.fillMaxSize(0.76f)) {
+                    val w = size.width
+                    val pen = palette.primary
+                    val stroke = 2.dp.toPx()
+                    drawCircle(
+                        pen, radius = w * 0.15f,
+                        center = Offset(w / 2, w * 0.32f), style = Stroke(stroke),
+                    )
+                    drawArc(
+                        pen, startAngle = 0f, sweepAngle = 180f, useCenter = false,
+                        topLeft = Offset(w * 0.15f, w * 0.52f), size = Size(w * 0.70f, w * 0.52f),
+                        style = Stroke(stroke, cap = StrokeCap.Round),
+                    )
+                }
+            }
+        }
+        ListeningOrb(active, orbDiameter)
+    }
+}
+
+@Composable
+private fun CallSubtitleStage(state: CallState) {
+    val palette = MaterialTheme.colorScheme
+    Box(
+        Modifier.fillMaxSize().widthIn(max = 640.dp)
+            .clip(MaterialTheme.shapes.medium)
+            .background(palette.surface.copy(alpha = 0.72f)),
+    ) {
+        CallTranscript(state)
+        Box(
+            Modifier.fillMaxWidth().height(60.dp).align(Alignment.TopCenter)
+                .background(Brush.verticalGradient(listOf(palette.surface, Color.Transparent))),
+        )
+        Box(
+            Modifier.fillMaxWidth().height(60.dp).align(Alignment.BottomCenter)
+                .background(Brush.verticalGradient(listOf(Color.Transparent, palette.surface))),
+        )
     }
 }
 
@@ -266,7 +387,7 @@ private fun CallControl(icon: CallIcon, label: String, enabled: Boolean = true, 
 private fun CallTranscript(state: CallState) {
     val list = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
-    var follow by remember { mutableStateOf(true) }
+    var follow by rememberSaveable { mutableStateOf(true) }
     val visibleDraft = state.draft.isNotBlank()
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress }.collect { scrolling ->
@@ -279,7 +400,8 @@ private fun CallTranscript(state: CallState) {
     }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
-            Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(20.dp),
+            Modifier.fillMaxSize(), state = list,
+            contentPadding = PaddingValues(horizontal = 36.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             items(state.lines, key = { it.ordinal }) { line ->
@@ -287,18 +409,18 @@ private fun CallTranscript(state: CallState) {
             }
             if (visibleDraft) item(key = "draft") { CallLine(state.draft, false, false) }
         }
-        if (!follow && state.lines.isNotEmpty()) {
-            TextButton(
-                onClick = {
-                    follow = true
-                    coroutineScope.launch {
-                        list.scrollToItem(state.lines.size - 1 + if (visibleDraft) 1 else 0, Int.MAX_VALUE / 2)
-                    }
-                },
-                modifier = Modifier.align(Alignment.BottomCenter)
-                    .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(50)),
-            ) { Text("回到最新") }
-        }
+        TextButton(
+            onClick = {
+                follow = true
+                coroutineScope.launch {
+                    list.scrollToItem(state.lines.size - 1 + if (visibleDraft) 1 else 0, Int.MAX_VALUE / 2)
+                }
+            },
+            modifier = Modifier.align(Alignment.BottomCenter).zIndex(1f).padding(bottom = 8.dp)
+                .offset(y = if (follow) 80.dp else 0.dp)
+                .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(50))
+                .graphicsLayer { alpha = if (follow) 0f else 1f },
+        ) { Text("回到最新") }
     }
 }
 
@@ -315,7 +437,7 @@ private fun CallLine(text: String, user: Boolean, interrupted: Boolean) {
                 text,
                 if (user) Modifier.background(colors.primaryContainer, MaterialTheme.shapes.medium).padding(12.dp)
                 else Modifier,
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 17.sp),
                 color = if (user) colors.onPrimaryContainer else colors.onSurface,
             )
             if (interrupted) Text("已打断", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
