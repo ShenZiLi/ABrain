@@ -4,51 +4,72 @@ import android.Manifest
 import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.abrain.archive.ArchiveRepository
 import app.abrain.archive.SessionSummaryRow
 import app.abrain.archive.VoiceLine
 import app.abrain.archive.playArchive
+import app.abrain.memory.MemoryScreen
 import app.abrain.recording.ListeningPhase
 import app.abrain.recording.ListeningState
 import app.abrain.recording.RecordingNotification
 import app.abrain.recording.RecordingService
 import app.abrain.recording.SAMPLE_RATE
 import app.abrain.recording.duration
+import app.abrain.ui.ABrainTheme
+import app.abrain.ui.GlassBackdrop
+import app.abrain.ui.GlassPanel
+import app.abrain.ui.ListeningOrb
+import app.abrain.ui.Mark
+import app.abrain.ui.MarkTile
+import app.abrain.ui.SegmentedChoice
+import app.abrain.ui.SettingsScreen
+import app.abrain.ui.StatusChip
 import app.abrain.voice.BailianCall
+import app.abrain.voice.BailianSettings
+import app.abrain.voice.BailianSettingsStore
 import app.abrain.voice.VoiceDialog
 import app.abrain.voice.VoiceTranscript
+import app.abrain.voice.testBailian
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
@@ -72,15 +93,20 @@ class MainActivity : ComponentActivity() {
     private val playback = MutableStateFlow<Playback?>(null)
     private var playJob: Job? = null
     private var showVoice by mutableStateOf(false)
+    private var page by mutableStateOf(0)
     private var voiceCall by mutableStateOf<BailianCall?>(null)
     private var transcript by mutableStateOf<List<VoiceLine>?>(null)
     private var voicePermissionError by mutableStateOf(false)
-    private var pendingVoice: Pair<String, String>? = null
+    private var pendingVoice: BailianSettings? = null
     private var openingVoice by mutableStateOf(false)
+    private val modelStore by lazy { BailianSettingsStore(applicationContext) }
+    private var modelSettings by mutableStateOf(BailianSettings())
+    private var settingsBusy by mutableStateOf(true)
+    private var settingsNotice by mutableStateOf<String?>(null)
     private val voicePermissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val pending = pendingVoice
         pendingVoice = null
-        if (granted && pending != null && showVoice) startVoice(pending.first, pending.second)
+        if (granted && pending != null && showVoice) startVoice(pending)
         else voicePermissionError = !granted
     }
 
@@ -94,8 +120,21 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.WHITE),
+        )
         RecordingNotification(this)
+        scope.launch {
+            try {
+                modelSettings = withContext(Dispatchers.IO) { modelStore.load() }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                settingsNotice = "无法读取模型配置，请重新保存。"
+            } finally {
+                settingsBusy = false
+            }
+        }
         scope.launch {
             try {
                 val archive = withContext(Dispatchers.IO) { ArchiveRepository.get(this@MainActivity) }
@@ -105,21 +144,39 @@ class MainActivity : ComponentActivity() {
                 message.value = "无法读取录音档案，请检查设备存储。"
             }
         }
-        val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
-            Configuration.UI_MODE_NIGHT_YES
         setContent {
-            MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+            ABrainTheme {
                 val status by RecordingService.state.collectAsState()
                 val archive by sessions.collectAsState()
                 val currentPlayback by playback.collectAsState()
                 val alert by message.collectAsState()
-                ListeningScreen(status, archive, currentPlayback, alert)
+                BackHandler(enabled = page == 2) { page = 0 }
+                Scaffold(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                    bottomBar = {
+                        Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+                            Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center) {
+                                Box(Modifier.widthIn(max = 540.dp)) {
+                                    SegmentedChoice(listOf("首页", "分身记忆", "设置"), page) { page = it }
+                                }
+                            }
+                        }
+                    },
+                ) { insets ->
+                    Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+                        when (page) {
+                            1 -> MemoryScreen(onClose = { page = 0 })
+                            2 -> SettingsScreen(modelSettings, settingsNotice, settingsBusy, ::saveModelSettings)
+                            else -> ListeningScreen(status, archive, currentPlayback, alert)
+                        }
+                    }
+                }
                 if (showVoice) {
                     VoiceDialog(
                         voiceCall,
-                        status.id == null && !openingVoice,
                         voicePermissionError,
-                        onStart = ::requestVoice,
                         onClose = {
                             showVoice = false
                             voiceCall?.stop()
@@ -138,87 +195,123 @@ class MainActivity : ComponentActivity() {
         player: Playback?,
         alert: String?,
     ) {
-        Surface(Modifier.fillMaxSize()) {
-            LazyColumn(
-                modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(horizontal = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+        GlassBackdrop {
+            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                val compact = maxHeight < 480.dp
+                LazyColumn(
+                    modifier = Modifier.widthIn(max = 576.dp).fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    item {
+                        Text("ABrain", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    }
+                    item { ListeningPanel(state, compact) }
+                    (alert ?: state.error)?.let { text ->
+                        item { Text(text, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                            Text("录音档案", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold)
+                            if (archive.isNotEmpty()) StatusChip("${archive.size} 段")
+                        }
+                    }
+                    if (archive.isEmpty()) item {
+                        GlassPanel(Modifier.fillMaxWidth()) {
+                            Text("结束录音后，可以在这里回听。", Modifier.padding(16.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    items(archive, key = { it.session.id }) { row ->
+                        val active = player?.takeIf { it.sessionId == row.session.id }
+                        GlassPanel(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val status = when (row.session.status) {
+                                    "interrupted" -> row.session.reason ?: "录音已中断"
+                                    "recording" -> "录音中"
+                                    "paused" -> "已暂停"
+                                    else -> "已保存"
+                                }
+                                val label = if (row.session.kind == "voice") "实时语音" else "静默倾听"
+                                Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
+                                    MarkTile(Mark.WAVE)
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                        Text(DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                                            .format(Date(row.session.createdAt)), style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    StatusChip(duration(row.frameCount / SAMPLE_RATE))
+                                }
+                                Text(status, style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (active != null) Text("录音时间 ${duration(active.positionMs / 1_000)}")
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    OutlinedButton(
+                                        enabled = state.id == null && row.frameCount > 0,
+                                        onClick = {
+                                            if (active != null) playback.value = active.copy(paused = !active.paused)
+                                            else play(row.session.id)
+                                        },
+                                    ) { Text(when (active?.paused) { true -> "继续播放"; false -> "暂停播放"; null -> "回听" }) }
+                                    if (active != null) {
+                                        OutlinedButton(onClick = ::stopPlayback) { Text("停止") }
+                                    } else if (row.session.kind == "voice") {
+                                        OutlinedButton(onClick = { showTranscript(row.session.id) }) { Text("查看对话") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun ListeningPanel(state: ListeningState, compact: Boolean) {
+        GlassPanel(Modifier.fillMaxWidth(), featured = true) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = if (compact) 8.dp else 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp),
             ) {
-                item {
-                    Text("静默倾听", style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(top = 24.dp))
+                ListeningOrb(state.phase == ListeningPhase.RECORDING, if (compact) 72.dp else 128.dp)
+                Text("静默倾听", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+                val label = when (state.phase) {
+                    ListeningPhase.IDLE -> "锁屏后也可以继续讲"
+                    ListeningPhase.PREPARING -> "正在准备麦克风"
+                    ListeningPhase.RECORDING -> "正在录音"
+                    ListeningPhase.PAUSED -> "录音已暂停"
+                    ListeningPhase.ENDING -> "正在保存录音"
                 }
-                item {
-                    val label = when (state.phase) {
-                        ListeningPhase.IDLE -> "主动开始后，锁屏也可以继续讲。"
-                        ListeningPhase.PREPARING -> "正在准备麦克风"
-                        ListeningPhase.RECORDING -> "正在录音"
-                        ListeningPhase.PAUSED -> "录音已暂停"
-                        ListeningPhase.ENDING -> "正在保存录音"
+                Text(label, style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                if (state.id != null) {
+                    Text(duration(state.seconds), style = MaterialTheme.typography.headlineMedium.copy(fontFeatureSettings = "tnum"))
+                }
+                when (state.phase) {
+                    ListeningPhase.IDLE -> {
+                        Button(onClick = ::requestRecording, modifier = Modifier.fillMaxWidth()) { Text("开始倾听") }
+                        OutlinedButton(
+                            onClick = ::requestVoice,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("实时语音") }
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(label, style = MaterialTheme.typography.bodyLarge)
-                        if (state.id != null) Text(duration(state.seconds), style = MaterialTheme.typography.headlineMedium)
-                    }
-                }
-                item {
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        when (state.phase) {
-                            ListeningPhase.IDLE -> {
-                                Button(onClick = ::requestRecording) { Text("开始倾听") }
-                                OutlinedButton(onClick = {
-                                    voicePermissionError = false
-                                    showVoice = true
-                                }) { Text("实时语音") }
-                            }
-                            ListeningPhase.RECORDING -> Button(onClick = { send(RecordingService.PAUSE, state.id) }) { Text("暂停") }
-                            ListeningPhase.PAUSED -> Button(onClick = { send(RecordingService.RESUME, state.id) }) { Text("继续") }
-                            else -> Unit
-                        }
-                        if (state.phase == ListeningPhase.RECORDING || state.phase == ListeningPhase.PAUSED) {
-                            OutlinedButton(onClick = { send(RecordingService.FINISH, state.id) }) { Text("结束") }
-                        }
-                    }
-                }
-                (alert ?: state.error)?.let { text ->
-                    item { Text(text, color = MaterialTheme.colorScheme.error) }
-                }
-                item {
-                    HorizontalDivider(Modifier.padding(vertical = 6.dp))
-                    Text("录音档案", style = MaterialTheme.typography.titleLarge)
-                }
-                if (archive.isEmpty()) item { Text("结束录音后，可以在这里回听。") }
-                items(archive, key = { it.session.id }) { row ->
-                    val active = player?.takeIf { it.sessionId == row.session.id }
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(row.session.createdAt)),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        val status = when (row.session.status) {
-                            "interrupted" -> row.session.reason ?: "录音已中断"
-                            "recording" -> "录音中"
-                            "paused" -> "已暂停"
-                            else -> "已保存"
-                        }
-                        val label = if (row.session.kind == "voice") "实时语音 · " else ""
-                        Text("$label${duration(row.frameCount / SAMPLE_RATE)} · $status")
-                        if (active != null) Text("录音时间 ${duration(active.positionMs / 1_000)}")
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            OutlinedButton(
-                                enabled = state.id == null && row.frameCount > 0,
-                                onClick = {
-                                    if (active != null) playback.value = active.copy(paused = !active.paused)
-                                    else play(row.session.id)
-                                },
-                            ) { Text(when (active?.paused) { true -> "继续播放"; false -> "暂停播放"; null -> "回听" }) }
-                            if (active != null) {
-                                OutlinedButton(onClick = ::stopPlayback) { Text("停止") }
-                            } else if (row.session.kind == "voice") {
-                                OutlinedButton(onClick = { showTranscript(row.session.id) }) { Text("查看对话") }
+                    ListeningPhase.RECORDING, ListeningPhase.PAUSED -> {
+                        val paused = state.phase == ListeningPhase.PAUSED
+                        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = { send(if (paused) RecordingService.RESUME else RecordingService.PAUSE, state.id) },
+                                modifier = Modifier.weight(1f),
+                            ) { Text(if (paused) "继续" else "暂停") }
+                            OutlinedButton(onClick = { send(RecordingService.FINISH, state.id) }, modifier = Modifier.weight(1f)) {
+                                Text("结束")
                             }
                         }
-                        HorizontalDivider(Modifier.padding(top = 4.dp))
                     }
+                    else -> Unit
                 }
             }
         }
@@ -261,23 +354,58 @@ class MainActivity : ComponentActivity() {
         startService(Intent(this, RecordingService::class.java).setAction(action).putExtra(RecordingService.SESSION_ID, id))
     }
 
-    private fun requestVoice(endpoint: String, token: String) {
+    private fun saveModelSettings(settings: BailianSettings) {
+        if (settingsBusy) return
+        settingsBusy = true
+        scope.launch {
+            try {
+                if (settings.enabled) {
+                    settingsNotice = "正在测试所选模型的连接…"
+                    try {
+                        testBailian(settings)
+                    } catch (failure: IllegalStateException) {
+                        settingsNotice = failure.message ?: "百炼连接测试失败。"
+                        return@launch
+                    }
+                }
+                withContext(Dispatchers.IO) { modelStore.save(settings) }
+                modelSettings = settings
+                settingsNotice = if (settings.enabled) "连接测试通过，设置已保存在本机。" else "模型设置已保存在本机。"
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                settingsNotice = "无法保存模型设置。"
+            } finally {
+                settingsBusy = false
+            }
+        }
+    }
+
+    private fun requestVoice() {
+        if (openingVoice || settingsBusy) return
+        if (!modelSettings.configured) {
+            settingsNotice = "请开启阿里云百炼、选择实时语音模型并保存设置。"
+            page = 2
+            return
+        }
         voicePermissionError = false
-        if (hasPermission(Manifest.permission.RECORD_AUDIO)) startVoice(endpoint, token)
+        voiceCall = null
+        showVoice = true
+        val settings = modelSettings
+        if (hasPermission(Manifest.permission.RECORD_AUDIO)) startVoice(settings)
         else {
-            pendingVoice = endpoint to token
+            pendingVoice = settings
             voicePermissions.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    private fun startVoice(endpoint: String, token: String) {
+    private fun startVoice(settings: BailianSettings) {
         if (openingVoice || voiceCall?.state?.value?.ended == false || RecordingService.state.value.id != null) return
         openingVoice = true
         scope.launch {
             try {
                 playJob?.cancelAndJoin()
                 if (showVoice && RecordingService.state.value.id == null) {
-                    voiceCall = BailianCall(this@MainActivity, endpoint, token)
+                    voiceCall = BailianCall(this@MainActivity, checkNotNull(settings.model), settings.apiKey)
                 }
             } finally {
                 openingVoice = false

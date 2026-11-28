@@ -10,6 +10,10 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RoomDatabase
 import kotlinx.coroutines.flow.Flow
+import app.abrain.memory.MemoryDao
+import app.abrain.memory.MemoryDimension
+import app.abrain.memory.MemoryRevision
+import app.abrain.memory.MemorySource
 
 @Entity(tableName = "sessions")
 data class Session(
@@ -77,7 +81,12 @@ interface ArchiveDao {
 
 data class SessionSummaryRow(@androidx.room.Embedded val session: Session, val frameCount: Long)
 
-@Database(entities = [Session::class, Segment::class, VoiceLine::class], version = 2)
+@Database(
+    entities = [Session::class, Segment::class, VoiceLine::class, MemorySource::class,
+        MemoryDimension::class, MemoryRevision::class],
+    version = 3,
+)
 abstract class ArchiveDatabase : RoomDatabase() {
     abstract fun archive(): ArchiveDao
+    abstract fun memory(): MemoryDao
 }

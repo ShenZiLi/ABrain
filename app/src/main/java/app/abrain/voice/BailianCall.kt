@@ -22,19 +22,16 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 
 internal data class CallState(
-    val status: String = "连接百炼网关",
+    val status: String = "正在连接阿里云百炼",
     val live: Boolean = false,
     val speaking: Boolean = false,
     val ended: Boolean = false,
@@ -52,7 +49,7 @@ internal fun validGateway(value: String): Boolean {
         runCatching { Request.Builder().url(value).build() }.isSuccess
 }
 
-internal class BailianCall(context: Context, endpoint: String, token: String) {
+internal class BailianCall(context: Context, model: BailianModel, apiKey: String) {
     private val app = context.applicationContext
     private val thread = HandlerThread("ABrain voice call").apply { start() }
     private val worker = Handler(thread.looper)
@@ -76,14 +73,12 @@ internal class BailianCall(context: Context, endpoint: String, token: String) {
     private var writtenFrames = 0L
     private var ordinal = 0
     private val samples = ShortArray(640)
-    private val startupTimeout = Runnable { finish("连接超时，请检查百炼网关。") }
+    private val startupTimeout = Runnable { finish("连接百炼超时，请检查网络。") }
 
     init {
-        val request = Request.Builder().url(endpoint)
-            .header("Authorization", "Bearer $token")
-            .build()
+        val request = bailianRequest(model, apiKey)
         worker.post {
-            socket = http.newWebSocket(request, object : WebSocketListener() {
+            socket = bailianHttp.newWebSocket(request, object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     worker.post {
                         if (!closed) try {
@@ -101,10 +96,7 @@ internal class BailianCall(context: Context, endpoint: String, token: String) {
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     worker.post {
-                        finish(
-                            if (response?.code == 403) "网关拒绝连接，请检查网关令牌。"
-                            else "无法连接语音网关，请检查地址和网络。",
-                        )
+                        finish(bailianFailure(response?.code))
                     }
                 }
             })
@@ -115,8 +107,9 @@ internal class BailianCall(context: Context, endpoint: String, token: String) {
     fun interrupt() {
         worker.post {
             if (!closed && responseId != null) try {
+                val generating = !responseDone
                 endReply(interrupted = true)
-                socket?.send("interrupt")
+                if (generating) send(JSONObject().put("type", "response.cancel"))
             } catch (_: Exception) {
                 finish("无法保存被打断的回答。")
             }
@@ -129,19 +122,20 @@ internal class BailianCall(context: Context, endpoint: String, token: String) {
 
     private fun event(event: JSONObject) {
         when (event.getString("type")) {
-            "ready" -> if (mic == null) startAudio()
-            "speech_started" -> {
+            "session.created" -> send(bailianSessionUpdate())
+            "session.updated" -> if (mic == null) startAudio()
+            "input_audio_buffer.speech_started" -> {
                 endReply(interrupted = true)
                 mutableState.value = mutableState.value.copy(status = "正在听你说")
             }
-            "speech_stopped" -> mutableState.value = mutableState.value.copy(status = "伴侣在回答")
-            "user_text" -> save("你", event.optString("text"))
-            "response_started" -> {
+            "input_audio_buffer.speech_stopped" -> mutableState.value = mutableState.value.copy(status = "伴侣在回答")
+            "conversation.item.input_audio_transcription.completed" -> save("你", event.optString("transcript"))
+            "response.created" -> {
                 endReply(interrupted = true)
-                responseId = event.getString("id")
+                responseId = event.getJSONObject("response").getString("id")
                 mutableState.value = mutableState.value.copy(speaking = true, status = "伴侣在回答")
             }
-            "audio" -> if (event.getString("id") == responseId) {
+            "response.audio.delta" -> if (event.getString("response_id") == responseId) {
                 val bytes = Base64.decode(event.getString("delta"), Base64.DEFAULT)
                 if (bytes.size % 2 != 0 || bufferedBytes + bytes.size > OUTPUT_RATE * 2 * 30) {
                     finish("回复音频缓冲异常，会话已结束。")
@@ -150,24 +144,29 @@ internal class BailianCall(context: Context, endpoint: String, token: String) {
                     bufferedBytes += bytes.size
                 }
             }
-            "assistant_delta", "assistant_text" -> if (event.getString("id") == responseId) {
-                reply = if (event.has("text")) event.getString("text").take(20_000)
+            "response.audio_transcript.delta", "response.audio_transcript.done" -> if (event.getString("response_id") == responseId) {
+                reply = if (event.has("transcript")) event.getString("transcript").take(20_000)
                 else (reply + event.optString("delta")).take(20_000)
                 mutableState.value = mutableState.value.copy(draft = reply)
             }
-            "response_done" -> if (event.getString("id") == responseId) {
-                if (event.optBoolean("interrupted")) endReply(interrupted = true)
-                else responseDone = true
+            "response.done" -> {
+                val response = event.getJSONObject("response")
+                if (response.getString("id") == responseId) {
+                    if (response.optString("status") == "completed") responseDone = true
+                    else endReply(interrupted = true)
+                }
             }
-            "error" -> finish(
-                when (event.optString("code")) {
-                    "busy" -> "百炼网关正在处理另一段会话。"
-                    "timeout" -> "语音会话超时。"
-                    "protocol" -> "语音网关拒绝了音频数据。"
-                    else -> "网关未能连通百炼，请检查服务端的地域、工作空间和模型权限。"
-                },
-            )
+            "error" -> {
+                val code = event.optJSONObject("error")?.optString("code").orEmpty()
+                if (code !in setOf("response_cancel_not_active", "response_not_found")) {
+                    finish("百炼拒绝了语音会话，请检查设置中的 Key 和模型权限。")
+                }
+            }
         }
+    }
+
+    private fun send(event: JSONObject) {
+        check(socket?.send(event.toString()) == true)
     }
 
     @SuppressLint("MissingPermission")
@@ -225,7 +224,9 @@ internal class BailianCall(context: Context, endpoint: String, token: String) {
                     val data = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
                     data.asShortBuffer().put(samples, 0, count)
                     val connection = checkNotNull(socket)
-                    check(connection.queueSize() < SAMPLE_RATE * 2L * 3 && connection.send(data.array().toByteString()))
+                    check(connection.queueSize() < SAMPLE_RATE * 3L * 3)
+                    send(JSONObject().put("type", "input_audio_buffer.append")
+                        .put("audio", Base64.encodeToString(data.array(), Base64.NO_WRAP)))
                 }
                 queued.firstOrNull()?.let { packet ->
                     if (sink.playState != AudioTrack.PLAYSTATE_PLAYING) sink.play()
@@ -295,7 +296,5 @@ internal class BailianCall(context: Context, endpoint: String, token: String) {
 
     companion object {
         private const val OUTPUT_RATE = 24_000
-        private val http = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS).build()
     }
 }

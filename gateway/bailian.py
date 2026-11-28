@@ -11,6 +11,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
+from gateway.memory import bailian_criteria, bailian_extract, install_memory
 
 
 MODEL = "qwen3.8-omni-flash-realtime"
@@ -191,9 +192,13 @@ class Conversation:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def create_app(settings=None, connector=connect):
+def create_app(settings=None, connector=connect, memory_extractor=bailian_extract, criteria_generator=bailian_criteria):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     busy = False
+    def resolve_settings():
+        return settings or Settings.from_env()
+
+    install_memory(app, resolve_settings, memory_extractor, criteria_generator)
 
     @app.websocket("/v1/voice")
     async def voice(client: WebSocket):

@@ -9,3 +9,4 @@ local.properties
 .venv/
 __pycache__/
 .env
+/.abrain-local/

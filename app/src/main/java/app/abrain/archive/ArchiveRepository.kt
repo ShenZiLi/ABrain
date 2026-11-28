@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import app.abrain.memory.MemoryRepository
 import java.io.File
 import java.io.IOException
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
@@ -17,7 +18,7 @@ class ArchiveRepository private constructor(context: Context) {
 
     private val keys = ArchiveKeys(root)
     private val files = EncryptedAudioFiles(File(root, "audio").ensureDirectory(), keys.audio)
-    private val dao = Room.databaseBuilder(context, ArchiveDatabase::class.java, "archive.db")
+    private val database = Room.databaseBuilder(context, ArchiveDatabase::class.java, "archive.db")
         .openHelperFactory(SupportOpenHelperFactory(keys.database))
         .addMigrations(object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -32,8 +33,26 @@ class ArchiveRepository private constructor(context: Context) {
                 )
             }
         })
+        .addMigrations(object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE memory_sources (
+                    id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, day TEXT NOT NULL, raw TEXT NOT NULL)""")
+                db.execSQL("""CREATE TABLE memory_dimensions (
+                    id TEXT NOT NULL PRIMARY KEY, profile TEXT NOT NULL, name TEXT NOT NULL,
+                    mode TEXT NOT NULL, rulesMode TEXT NOT NULL, criteria TEXT NOT NULL)""")
+                db.execSQL("""CREATE UNIQUE INDEX index_memory_dimensions_profile_name
+                    ON memory_dimensions (profile, name)""")
+                db.execSQL("""CREATE TABLE memory_revisions (
+                    dimensionId TEXT NOT NULL, layer INTEGER NOT NULL, day TEXT NOT NULL,
+                    version INTEGER NOT NULL, markdown TEXT NOT NULL, sourceRefs TEXT NOT NULL,
+                    savedAt INTEGER NOT NULL, PRIMARY KEY (dimensionId, layer, day, version),
+                    FOREIGN KEY (dimensionId) REFERENCES memory_dimensions(id)
+                    ON UPDATE NO ACTION ON DELETE NO ACTION)""")
+            }
+        })
         .build()
-        .archive()
+    private val dao = database.archive()
+    internal val memories = MemoryRepository(database)
 
     init {
         files.recover({ id -> dao.segments(id).mapTo(mutableSetOf()) { it.sequence } }) { segment ->
