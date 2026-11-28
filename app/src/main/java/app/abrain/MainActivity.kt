@@ -32,10 +32,13 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.abrain.archive.ArchiveRepository
 import app.abrain.archive.SessionSummaryRow
+import app.abrain.archive.VoiceLine
 import app.abrain.archive.playArchive
 import app.abrain.recording.ListeningPhase
 import app.abrain.recording.ListeningState
@@ -43,6 +46,9 @@ import app.abrain.recording.RecordingNotification
 import app.abrain.recording.RecordingService
 import app.abrain.recording.SAMPLE_RATE
 import app.abrain.recording.duration
+import app.abrain.voice.BailianCall
+import app.abrain.voice.VoiceDialog
+import app.abrain.voice.VoiceTranscript
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
@@ -65,6 +71,18 @@ class MainActivity : ComponentActivity() {
     private val message = MutableStateFlow<String?>(null)
     private val playback = MutableStateFlow<Playback?>(null)
     private var playJob: Job? = null
+    private var showVoice by mutableStateOf(false)
+    private var voiceCall by mutableStateOf<BailianCall?>(null)
+    private var transcript by mutableStateOf<List<VoiceLine>?>(null)
+    private var voicePermissionError by mutableStateOf(false)
+    private var pendingVoice: Pair<String, String>? = null
+    private var openingVoice by mutableStateOf(false)
+    private val voicePermissions = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val pending = pendingVoice
+        pendingVoice = null
+        if (granted && pending != null && showVoice) startVoice(pending.first, pending.second)
+        else voicePermissionError = !granted
+    }
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
@@ -96,6 +114,19 @@ class MainActivity : ComponentActivity() {
                 val currentPlayback by playback.collectAsState()
                 val alert by message.collectAsState()
                 ListeningScreen(status, archive, currentPlayback, alert)
+                if (showVoice) {
+                    VoiceDialog(
+                        voiceCall,
+                        status.id == null && !openingVoice,
+                        voicePermissionError,
+                        onStart = ::requestVoice,
+                        onClose = {
+                            showVoice = false
+                            voiceCall?.stop()
+                        },
+                    )
+                }
+                transcript?.let { VoiceTranscript(it) { transcript = null } }
             }
         }
     }
@@ -132,7 +163,13 @@ class MainActivity : ComponentActivity() {
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         when (state.phase) {
-                            ListeningPhase.IDLE -> Button(onClick = ::requestRecording) { Text("开始倾听") }
+                            ListeningPhase.IDLE -> {
+                                Button(onClick = ::requestRecording) { Text("开始倾听") }
+                                OutlinedButton(onClick = {
+                                    voicePermissionError = false
+                                    showVoice = true
+                                }) { Text("实时语音") }
+                            }
                             ListeningPhase.RECORDING -> Button(onClick = { send(RecordingService.PAUSE, state.id) }) { Text("暂停") }
                             ListeningPhase.PAUSED -> Button(onClick = { send(RecordingService.RESUME, state.id) }) { Text("继续") }
                             else -> Unit
@@ -163,7 +200,8 @@ class MainActivity : ComponentActivity() {
                             "paused" -> "已暂停"
                             else -> "已保存"
                         }
-                        Text("${duration(row.frameCount / SAMPLE_RATE)} · $status")
+                        val label = if (row.session.kind == "voice") "实时语音 · " else ""
+                        Text("$label${duration(row.frameCount / SAMPLE_RATE)} · $status")
                         if (active != null) Text("录音时间 ${duration(active.positionMs / 1_000)}")
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             OutlinedButton(
@@ -175,6 +213,8 @@ class MainActivity : ComponentActivity() {
                             ) { Text(when (active?.paused) { true -> "继续播放"; false -> "暂停播放"; null -> "回听" }) }
                             if (active != null) {
                                 OutlinedButton(onClick = ::stopPlayback) { Text("停止") }
+                            } else if (row.session.kind == "voice") {
+                                OutlinedButton(onClick = { showTranscript(row.session.id) }) { Text("查看对话") }
                             }
                         }
                         HorizontalDivider(Modifier.padding(top = 4.dp))
@@ -185,6 +225,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestRecording() {
+        if (openingVoice || voiceCall?.state?.value?.ended == false) return
         message.value = null
         val missing = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
             .filterNot(::hasPermission)
@@ -192,6 +233,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun beginRecording() {
+        if (openingVoice || voiceCall?.state?.value?.ended == false) return
         val manager = getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled() ||
             manager.getNotificationChannel(RecordingNotification.CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
@@ -219,12 +261,47 @@ class MainActivity : ComponentActivity() {
         startService(Intent(this, RecordingService::class.java).setAction(action).putExtra(RecordingService.SESSION_ID, id))
     }
 
+    private fun requestVoice(endpoint: String, token: String) {
+        voicePermissionError = false
+        if (hasPermission(Manifest.permission.RECORD_AUDIO)) startVoice(endpoint, token)
+        else {
+            pendingVoice = endpoint to token
+            voicePermissions.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun startVoice(endpoint: String, token: String) {
+        if (openingVoice || voiceCall?.state?.value?.ended == false || RecordingService.state.value.id != null) return
+        openingVoice = true
+        scope.launch {
+            try {
+                playJob?.cancelAndJoin()
+                if (showVoice && RecordingService.state.value.id == null) {
+                    voiceCall = BailianCall(this@MainActivity, endpoint, token)
+                }
+            } finally {
+                openingVoice = false
+            }
+        }
+    }
+
+    private fun showTranscript(id: String) {
+        scope.launch {
+            try {
+                transcript = withContext(Dispatchers.IO) { ArchiveRepository.get(this@MainActivity).voiceLines(id) }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                message.value = "暂时无法打开这段对话。"
+            }
+        }
+    }
+
     private fun play(id: String) {
         val previous = playJob
         previous?.cancel()
         playJob = scope.launch {
             previous?.join()
-            if (RecordingService.state.value.id != null) return@launch
+            if (RecordingService.state.value.id != null || voiceCall?.state?.value?.ended == false) return@launch
             message.value = null
             playback.value = Playback(id)
             try {
@@ -253,6 +330,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         stopPlayback()
+        voiceCall?.stop()
         super.onStop()
     }
 

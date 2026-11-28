@@ -2,6 +2,7 @@ package app.abrain.archive
 
 import androidx.room.Dao
 import androidx.room.Database
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Insert
@@ -16,6 +17,7 @@ data class Session(
     val createdAt: Long,
     val status: String = "recording",
     val reason: String? = null,
+    @ColumnInfo(defaultValue = "'listening'") val kind: String = "listening",
 )
 
 @Entity(
@@ -27,9 +29,28 @@ data class Session(
 )
 data class Segment(val sessionId: String, val sequence: Int, val startMs: Long, val frames: Int)
 
+@Entity(
+    tableName = "voice_lines",
+    primaryKeys = ["sessionId", "ordinal"],
+    foreignKeys = [
+        ForeignKey(entity = Session::class, parentColumns = ["id"], childColumns = ["sessionId"]),
+    ],
+)
+data class VoiceLine(
+    val sessionId: String,
+    val ordinal: Int,
+    val speaker: String,
+    val text: String,
+    val interrupted: Boolean,
+)
+
 @Dao
 interface ArchiveDao {
     @Insert fun insertSession(session: Session)
+    @Insert fun insertVoiceLine(line: VoiceLine)
+
+    @Query("SELECT * FROM voice_lines WHERE sessionId = :id ORDER BY ordinal")
+    fun voiceLines(id: String): List<VoiceLine>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     fun insertSegment(segment: Segment)
@@ -56,7 +77,7 @@ interface ArchiveDao {
 
 data class SessionSummaryRow(@androidx.room.Embedded val session: Session, val frameCount: Long)
 
-@Database(entities = [Session::class, Segment::class], version = 1)
+@Database(entities = [Session::class, Segment::class, VoiceLine::class], version = 2)
 abstract class ArchiveDatabase : RoomDatabase() {
     abstract fun archive(): ArchiveDao
 }
