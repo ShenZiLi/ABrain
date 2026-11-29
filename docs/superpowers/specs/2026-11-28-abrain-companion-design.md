@@ -83,3 +83,50 @@ ABrain 是一位可以用语音交谈、安静听你讲述，并随着相处逐�
 2. **再验证语音体验。** 在目标网络以 30 轮中文对话测量从用户说完到播放首段回复音频的延迟，目标中位数 1.5 秒以内、九成 3 秒以内。打断后 300 毫秒内停止旧轮次播放，网络波动、蓝牙切换和延迟响应都要能恢复或给出清楚状态。以上是原型验收目标，实际数值需要实测。
 3. **交付完整闭环。** 录一段新经历，选段转写、修正并确认候选记忆。用一段新对话触发相关引用，再删除原会话，验证新会话中不再检索该引用。覆盖重试重复回执、删除与任务竞争、来源修订、伴侣提议审批、人格回滚和备份还原。
 4. **开始双分身原型。** 待首版可稳定留存和修正素材，再按上述评估方式构建各自的试聊版本。先用自己的素材进行小范围验证，以便发现源事实、口吻与判断差异。
+
+
+## 首页与实时语音共用头像（2026-11-28）
+
+按用户提供的参考图生成一张 1:1 头像，供首页 AI 伴侣和实时语音共用。只保留脸部、头发和发饰，保留蓝紫发色、蓝眼睛、白蕾丝发箍和深蓝蝴蝶结。雾蓝背景延续全应用亮色玻璃基调。构图按居中圆形显示设计，兼顾实时语音 220 dp 和紧凑模式 148 dp 下的辨识度。
+
+候选 PNG 见 [伴侣头像 V3](assets/companion-avatar-v3.png)。V3 已接入 Android 首页待机状态和实时语音人像模式，两处复用同一张圆形头像。首页录音过程中继续显示声纹球，用于提示录音状态。实时语音沿用 220 dp 和紧凑模式 148 dp 的容器。
+
+内置生图工具使用的提示词：
+
+> Create exactly ONE square 1:1 ABrain avatar by carefully editing the supplied reference. Strict tight beauty headshot, HEAD ONLY from lace headpiece to chin, with blue hair at either side. Bottom framing just under the chin like the source but even tighter below chin. Absolutely no visible shoulders, bust, torso, clothing, collar, arms or hands anywhere. Show only face, head, hair and hair ornaments. Lower edge can crop hair at chin level naturally, with no floating isolated head. Preserve recognizable exact facial features, blue eyes, blue-violet hair, wispy fringe, white lace headpiece, navy bows, direct gaze and original realistic photographic style. Place headpiece and bows inside centered circular crop with modest safe margin, face large enough to read at 148dp. Pale frost-blue plain background, diffuse neutral light, no border ring, no typography or UI. One square image, one subject.
+
+
+第二版根据反馈缩小画面中的人物。人物约占方图宽度的三分之二，四周增加雾蓝留白，依然只保留头部和发饰。第一版保留供对照。
+
+第二版使用内置生图工具，提示词如下。
+
+> Recompose image 1 into a single 1:1 ABrain avatar. Zoom OUT substantially by shrinking the existing entire head-only portrait uniformly to about 72% of its current linear size inside the same square, with approximately 15–16% margin on the top, left and right. Keep eyes and face exact, retain all blue hair, white lace and navy bows. Extend the same very pale frost-blue solid background into the margins seamlessly. Keep the shaped lower crop of the head and hair around the chin, no shoulders, collar, clothes or torso. One character, centered circular-safe composition, no outline, text, UI or added objects.
+
+第三版在第二版构图上略微上扬嘴角，保持闭嘴微笑，沿用原有头部比例和雾蓝留白。使用内置生图工具，提示词如下。
+
+> Make one tiny localized expression edit to the supplied ABrain avatar V2: raise the corners of the mouth a little to create a subtle, soft closed-mouth smile, no visible teeth. Keep the same lip shape and natural skin. Preserve the identity, eyes, gaze, hairstyle, accessories, head-only circular lower crop, original subject scale (about 66% canvas width), placement, square dimensions and surrounding pale frost-blue negative space. Do not zoom, shift, reframe, add clothing or retouch other features.
+
+
+### 新参考图裁切预览
+
+从新上传的参考图裁出 874 × 874 像素的 1:1 方图，保留发箍和两侧蝴蝶结，下缘收在下巴附近。[裁切预览](assets/companion-avatar-crop-preview.png) 待确认头像的摆放方式后再接入。
+
+[第二版裁切预览](assets/companion-avatar-crop-preview-v2.png) 将裁切框向下移动 40 像素，减少头顶留白，仍为 874 × 874 像素。
+
+已采用第二版裁切替换首页待机和实时语音共用头像。调试 APK 已覆盖安装到 RMX5010 真机。
+
+### 白底参考图微笑预览
+
+将用户标出的嘴角轻微上扬，保持闭嘴，去除红色圈注。[微笑预览](assets/companion-avatar-soft-smile-preview.png) 已确认直接使用白底原图，替换首页待机和实时语音人像模式共用的头像。
+
+内置生图工具提示词
+
+> Make a tightly localized photographic edit to the supplied square reference portrait. The red freehand outline is an editing annotation, remove it cleanly and preserve skin texture. Raise just both corners of the mouth very slightly, yielding a gentle barely perceptible closed-mouth smile, no visible teeth, same lip fullness, color and width. Preserve exact face and gaze, hairstyle, lace headdress, both bows, clothing, white background, original crop and relative scale. Do not reframe, zoom or change any feature outside the annotated region. Output one clean square portrait without annotations.
+
+### 实时通话圆形透明头像（2026-11-29）
+
+通话页去除推荐话术，将方形面板改为圆形头像区域。原白底微笑图经内置生图工具去除背景，保留透明通道，生成独立的通话资源 [透明头像](../../../app/src/main/res/drawable-nodpi/companion_call_avatar.png)，直接叠在应用背景渐变上。首页继续使用其独立资源。已确认透明图外围采样 alpha 为 0。提示词如下。
+
+> Edit this EXACT supplied portrait only by removing the plain white background outside the person, creating genuine transparent alpha. Preserve the existing face, faint closed-mouth smile, blue-violet hair strands, white lace headpiece, navy bows and all clothing pixels and their lighting as closely as possible. White lace is foreground and must remain opaque and detailed. Maintain the original square framing and head scale. Refine soft antialiased hair edges with no white fringe. Output a single transparent PNG cutout to composite directly on a pale blue app gradient. No new background, frame, shadow, lighting effect, text, or other additions.
+
+调试构建与 Lint 通过，已覆盖安装至 RMX5010。实机切换到人像模式，确认推荐话术消失、方形底板移除，透明头像直接融合蓝色背景。检查后结束测试通话。
