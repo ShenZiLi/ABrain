@@ -1,6 +1,9 @@
 package app.abrain.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.runtime.remember
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,9 +34,12 @@ internal fun SettingsHomeScreen(
     onThemeMode: (ThemeMode) -> Unit,
     modelConfigured: Boolean,
     onOpenModelSettings: () -> Unit,
+    onOpenRecordingArchive: () -> Unit,
+    onOpenRecognition: () -> Unit,
 ) {
     val palette = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
+    val modelRowInteraction = remember { MutableInteractionSource() }
     GlassBackdrop {
         Column(
             Modifier.fillMaxSize().widthIn(max = 576.dp)
@@ -61,7 +67,11 @@ internal fun SettingsHomeScreen(
                 }
             }
             GlassPanel(
-                Modifier.fillMaxWidth().clickable(onClick = onOpenModelSettings)
+                Modifier.fillMaxWidth().pressFeedback(modelRowInteraction).clickable(
+                    interactionSource = modelRowInteraction,
+                    indication = LocalIndication.current,
+                    onClick = onOpenModelSettings,
+                )
                     .semantics { contentDescription = "进入模型配置" },
                 featured = true,
             ) {
@@ -76,6 +86,12 @@ internal fun SettingsHomeScreen(
                             maxLines = 1, style = typography.bodySmall, color = palette.onSurfaceVariant)
                     }
                 }
+            }
+            OutlinedButton(onClick = onOpenRecordingArchive, modifier = Modifier.fillMaxWidth()) {
+                Text("录音档案")
+            }
+            OutlinedButton(onClick = onOpenRecognition, modifier = Modifier.fillMaxWidth()) {
+                Text("倾听识别、人名与项目热词")
             }
         }
     }

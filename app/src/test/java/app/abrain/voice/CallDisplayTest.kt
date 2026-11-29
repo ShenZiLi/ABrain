@@ -8,10 +8,10 @@ import org.junit.Test
 
 class CallDisplayTest {
     @Test
-    fun defaultShowsSubtitles() {
-        assertEquals(CallDisplayMode.SUBTITLES, CallDisplayMode.Default)
-        assertTrue(CallDisplayMode.Default.showsSubtitles)
-        assertFalse(CallDisplayMode.Default.showsPortrait)
+    fun defaultShowsPortraitUntilSubtitlesAreEnabled() {
+        assertEquals(CallDisplayMode.PORTRAIT, CallDisplayMode.Default)
+        assertFalse(CallDisplayMode.Default.showsSubtitles)
+        assertTrue(CallDisplayMode.Default.showsPortrait)
     }
 
     @Test

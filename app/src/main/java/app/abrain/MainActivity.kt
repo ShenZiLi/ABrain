@@ -1,5 +1,11 @@
 package app.abrain
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+
 import android.Manifest
 import android.app.NotificationManager
 import android.content.Intent
@@ -27,8 +33,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.widthIn
@@ -36,9 +44,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material3.Button
+import app.abrain.ui.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import app.abrain.ui.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -70,7 +78,10 @@ import app.abrain.ui.GlassBackdrop
 import app.abrain.ui.GlassPanel
 import app.abrain.ui.Motion
 import app.abrain.ui.motionDuration
+import app.abrain.ui.pageTransition
+import app.abrain.ui.CompanionAvatar
 import app.abrain.ui.ListeningOrb
+import app.abrain.ui.LocalDarkTheme
 import app.abrain.ui.Mark
 import app.abrain.ui.MarkTile
 import app.abrain.ui.SegmentedChoice
@@ -83,6 +94,8 @@ import app.abrain.voice.BailianCall
 import app.abrain.voice.BailianSettings
 import app.abrain.voice.BailianSettingsStore
 import app.abrain.voice.VoiceScreen
+import app.abrain.voice.VoiceCallService
+import app.abrain.voice.CallPictureSource
 import app.abrain.voice.VoiceTranscript
 import app.abrain.voice.testBailian
 import java.text.DateFormat
@@ -108,15 +121,20 @@ class MainActivity : ComponentActivity() {
     private val playback = MutableStateFlow<Playback?>(null)
     private var playJob: Job? = null
     private var showVoice by mutableStateOf(false)
+    private var showListening by mutableStateOf(false)
+    private var showRecognitionSettings by mutableStateOf(false)
     private var page by mutableStateOf(0)
     private var showModelSettings by mutableStateOf(false)
+    private var showRecordingArchive by mutableStateOf(false)
     private var themeMode by mutableStateOf(ThemeMode.SYSTEM)
     private val themeStore by lazy { ThemeModeStore(applicationContext) }
     private var voiceCall by mutableStateOf<BailianCall?>(null)
     private var transcript by mutableStateOf<List<VoiceLine>?>(null)
+    private var timelineSession by mutableStateOf<String?>(null)
     private var voicePermissionError by mutableStateOf(false)
     private var pendingVoice: BailianSettings? = null
     private var openingVoice by mutableStateOf(false)
+    private var mediaPermissionPending = false
     private val modelStore by lazy { BailianSettingsStore(applicationContext) }
     private var modelSettings by mutableStateOf(BailianSettings())
     private var settingsBusy by mutableStateOf(true)
@@ -126,6 +144,25 @@ class MainActivity : ComponentActivity() {
         pendingVoice = null
         if (granted && pending != null && showVoice) startVoice(pending)
         else if (showVoice && pending != null) voicePermissionError = !granted
+    }
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        mediaPermissionPending = false
+        if (!showVoice) return@registerForActivityResult
+        if (granted) VoiceCallService.active?.toggleCamera(display?.rotation ?: 0)
+        else reportMediaNotice("未授予摄像头权限，语音通话仍在继续。")
+    }
+    private val sharePermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        mediaPermissionPending = false
+        if (!showVoice) return@registerForActivityResult
+        val consent = result.data
+        if (result.resultCode == RESULT_OK && consent != null) VoiceCallService.share(this, consent)
+        else reportMediaNotice("已取消屏幕共享，语音通话仍在继续。")
+    }
+    private val callNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        mediaPermissionPending = false
+        if (!showVoice) return@registerForActivityResult
+        if (granted) requestScreenCapture()
+        else reportMediaNotice("请允许通知后共享屏幕，以便在其他 App 中停止共享或挂断。")
     }
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -139,6 +176,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         RecordingNotification(this)
+        resumeSharedCall(intent)
+        if (intent.getBooleanExtra("open_listening", false)) showListening = true
+        scope.launch {
+            VoiceCallService.call.collect { call ->
+                if (showVoice || call?.state?.value?.ended == false) voiceCall = call
+            }
+        }
         applySystemBars(themeMode)
         themeMode = themeStore.load()
         scope.launch {
@@ -158,70 +202,121 @@ class MainActivity : ComponentActivity() {
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 message.value = "无法读取录音档案，请检查设备存储。"
+                if (BuildConfig.DEBUG) android.util.Log.e("ABrainArchive", "Archive initialization failed", failure)
             }
         }
         setContent {
             ABrainTheme(themeMode) {
-                if (showVoice) {
-                    VoiceScreen(voiceCall, voicePermissionError, ::retryVoice, ::closeVoice)
+                val listening by RecordingService.state.collectAsState()
+                if (showRecognitionSettings) {
+                    app.abrain.recording.MessageSettingsScreen(onClose = { showRecognitionSettings = false })
+                } else if (showListening) {
+                    app.abrain.recording.ListeningScreen(
+                        listening,
+                        onCollapse = { showListening = false },
+                        onPause = { send(RecordingService.PAUSE, listening.id) },
+                        onResume = { send(RecordingService.RESUME, listening.id) },
+                        onFinish = { send(RecordingService.FINISH, listening.id) },
+                        onRetry = { send(RecordingService.RETRY_SUBTITLES, listening.id) },
+                        onConfigure = { showRecognitionSettings = true },
+                        onViewOriginal = { showListening = false; page = 1 },
+                    )
                 } else {
-                    val status by RecordingService.state.collectAsState()
-                    val archive by sessions.collectAsState()
-                    val currentPlayback by playback.collectAsState()
-                    val alert by message.collectAsState()
-                    BackHandler(enabled = page == 2) {
-                        if (showModelSettings) showModelSettings = false else page = 0
-                    }
-                    Scaffold(
-                        containerColor = MaterialTheme.colorScheme.background,
-                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        bottomBar = {
-                            Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
-                                Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center) {
-                                    Box(Modifier.widthIn(max = 540.dp)) {
-                                        SegmentedChoice(listOf("首页", "分身记忆", "设置"), page) { page = it }
-                                    }
+                    val routeDuration = motionDuration(240)
+                    AnimatedContent(
+                        targetState = showVoice,
+                        modifier = Modifier.fillMaxSize(),
+                        transitionSpec = { pageTransition(routeDuration, forward = targetState, travel = 5) },
+                        label = "call-navigation",
+                    ) { voiceVisible ->
+                        if (voiceVisible) {
+                            val pictures by VoiceCallService.pictures.collectAsState()
+                            val startupError by VoiceCallService.startupError.collectAsState()
+                            VoiceScreen(voiceCall, voicePermissionError, ::retryVoice, ::closeVoice,
+                                pictures, startupError, ::toggleCallCamera, ::toggleCallShare,
+                                onFlipCamera = { VoiceCallService.active?.flipCamera(display?.rotation ?: 0) },
+                            )
+                        } else {
+                            val status by RecordingService.state.collectAsState()
+                            val archive by sessions.collectAsState()
+                            val currentPlayback by playback.collectAsState()
+                            val alert by message.collectAsState()
+                            BackHandler(enabled = page == 2) {
+                                when {
+                                    showRecordingArchive -> showRecordingArchive = false
+                                    showModelSettings -> showModelSettings = false
+                                    else -> page = 0
                                 }
                             }
-                        },
-                    ) { insets ->
-                        Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
-                            when (page) {
-                                1 -> MemoryScreen(modelSettings, onClose = { page = 0 }, onConfigure = { page = 2 })
-                                2 -> {
-                                    val duration = motionDuration(Motion.EnterMs)
+                            Scaffold(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                                bottomBar = {
+                                    Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+                                        Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center) {
+                                            Box(Modifier.widthIn(max = 540.dp)) {
+                                                SegmentedChoice(listOf("首页", "记忆", "设置"), page) { page = it }
+                                            }
+                                        }
+                                    }
+                                },
+                            ) { insets ->
+                                Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+                                    val tabDuration = motionDuration(Motion.EnterMs)
                                     AnimatedContent(
-                                        targetState = showModelSettings,
-                                        transitionSpec = {
-                                            val enter = fadeIn(animationSpec = tween(duration, easing = EaseOutStrong)) +
-                                                scaleIn(initialScale = 0.97f, animationSpec = tween(duration, easing = EaseOutStrong))
-                                            enter togetherWith fadeOut(animationSpec = tween(duration, easing = EaseOutStrong))
-                                        },
-                                        label = "settings-navigation",
-                                    ) { detail ->
-                                        if (detail) {
-                                            SettingsScreen(modelSettings, settingsNotice, settingsBusy,
-                                                ::saveModelSettings) { showModelSettings = false }
-                                        } else {
-                                            SettingsHomeScreen(
-                                                themeMode = themeMode,
-                                                onThemeMode = { mode ->
-                                                    themeMode = mode
-                                                    themeStore.save(mode)
-                                                    applySystemBars(mode)
-                                                },
-                                                modelConfigured = modelSettings.configured,
-                                                onOpenModelSettings = { showModelSettings = true },
-                                            )
+                                        targetState = page,
+                                        modifier = Modifier.fillMaxSize(),
+                                        transitionSpec = { pageTransition(tabDuration, forward = targetState > initialState) },
+                                        label = "main-navigation",
+                                    ) { visiblePage ->
+                                        when (visiblePage) {
+                                            1 -> MemoryScreen(modelSettings, onClose = { page = 0 }, onConfigure = { page = 2 })
+                                            2 -> {
+                                                if (showRecordingArchive) {
+                                                    ListeningScreen(status, alert, archive, currentPlayback)
+                                                } else {
+                                                    val duration = motionDuration(Motion.EnterMs)
+                                                    AnimatedContent(
+                                                        targetState = showModelSettings,
+                                                        transitionSpec = {
+                                                            val enter = fadeIn(animationSpec = tween(duration, easing = EaseOutStrong)) +
+                                                                scaleIn(initialScale = 0.97f, animationSpec = tween(duration, easing = EaseOutStrong))
+                                                            enter togetherWith fadeOut(animationSpec = tween(duration, easing = EaseOutStrong))
+                                                        },
+                                                        label = "settings-navigation",
+                                                    ) { detail ->
+                                                        if (detail) {
+                                                            SettingsScreen(modelSettings, settingsNotice, settingsBusy,
+                                                                ::saveModelSettings) { showModelSettings = false }
+                                                        } else {
+                                                            SettingsHomeScreen(
+                                                                themeMode = themeMode,
+                                                                onThemeMode = { mode ->
+                                                                    themeMode = mode
+                                                                    themeStore.save(mode)
+                                                                    applySystemBars(mode)
+                                                                },
+                                                                modelConfigured = modelSettings.configured,
+                                                                onOpenModelSettings = { showModelSettings = true },
+                                                                onOpenRecordingArchive = { showRecordingArchive = true },
+                                                                onOpenRecognition = { showRecognitionSettings = true },
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            else -> ListeningScreen(status, alert)
                                         }
                                     }
                                 }
-                                else -> ListeningScreen(status, archive, currentPlayback, alert)
+                            }
+                            transcript?.let { VoiceTranscript(it) { transcript = null } }
+                            timelineSession?.let { id ->
+                                app.abrain.recording.TranscriptReview(id, onClose = { timelineSession = null })
                             }
                         }
                     }
-                    transcript?.let { VoiceTranscript(it) { transcript = null } }
                 }
             }
         }
@@ -230,9 +325,9 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun ListeningScreen(
         state: ListeningState,
-        archive: List<SessionSummaryRow>,
-        player: Playback?,
         alert: String?,
+        archive: List<SessionSummaryRow>? = null,
+        player: Playback? = null,
     ) {
         GlassBackdrop {
             BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -242,12 +337,18 @@ class MainActivity : ComponentActivity() {
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    item {
-                        Text("ABrain", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    if (archive == null) {
+                        item {
+                            Text("ABrain", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        }
+                        item { ListeningPanel(state, compact) }
+                        (alert ?: state.error)?.let { text ->
+                            item { Text(text, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+                        }
+                        return@LazyColumn
                     }
-                    item { ListeningPanel(state, compact) }
-                    (alert ?: state.error)?.let { text ->
-                        item { Text(text, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
+                    item {
+                        OutlinedButton(onClick = { showRecordingArchive = false }) { Text("返回设置") }
                     }
                     item {
                         Row(Modifier.fillMaxWidth().padding(top = 6.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
@@ -311,7 +412,7 @@ class MainActivity : ComponentActivity() {
                                     ) { Text(when (active?.paused) { true -> "继续播放"; false -> "暂停播放"; null -> "回听" }) }
                                     if (active != null) {
                                         OutlinedButton(onClick = ::stopPlayback) { Text("停止") }
-                                    } else if (row.session.kind == "voice") {
+                                    } else {
                                         OutlinedButton(onClick = { showTranscript(row.session.id) }) { Text("查看对话") }
                                     }
                                 }
@@ -331,47 +432,40 @@ class MainActivity : ComponentActivity() {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 8.dp),
             ) {
-                ListeningOrb(state.phase == ListeningPhase.RECORDING, if (compact) 72.dp else 128.dp)
-                Text("静默倾听", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-                val label = when (state.phase) {
-                    ListeningPhase.IDLE -> "锁屏后也可以继续讲"
-                    ListeningPhase.PREPARING -> "正在准备麦克风"
-                    ListeningPhase.RECORDING -> "正在录音"
-                    ListeningPhase.PAUSED -> "录音已暂停"
-                    ListeningPhase.ENDING -> "正在保存录音"
-                }
-                Text(label, style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-                if (state.id != null) {
-                    Text(duration(state.seconds), style = MaterialTheme.typography.headlineMedium.copy(fontFeatureSettings = "tnum"))
-                }
-                when (state.phase) {
-                    ListeningPhase.IDLE -> {
-                        Button(onClick = ::requestRecording, modifier = Modifier.fillMaxWidth()) { Text("开始倾听") }
-                        OutlinedButton(
-                            onClick = ::requestVoice,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("实时语音") }
-                    }
-                    ListeningPhase.RECORDING, ListeningPhase.PAUSED -> {
-                        val paused = state.phase == ListeningPhase.PAUSED
-                        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(10.dp)) {
-                            Button(
-                                onClick = { send(if (paused) RecordingService.RESUME else RecordingService.PAUSE, state.id) },
-                                modifier = Modifier.weight(1f),
-                            ) { Text(if (paused) "继续" else "暂停") }
-                            OutlinedButton(onClick = { send(RecordingService.FINISH, state.id) }, modifier = Modifier.weight(1f)) {
-                                Text("结束")
-                            }
-                        }
-                    }
-                    else -> Unit
+                CompanionAvatar(Modifier.size(if (compact) 72.dp else 128.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    HomeGlassButton(if (state.id != null) "返回倾听" else "倾听", ::requestRecording, Modifier.weight(1f))
+                    HomeGlassButton("聊天", ::requestVoice, Modifier.weight(1f))
                 }
             }
         }
     }
 
+    @Composable
+    private fun HomeGlassButton(label: String, onClick: () -> Unit, modifier: Modifier) {
+        val shape = MaterialTheme.shapes.medium
+        val dark = LocalDarkTheme.current
+        val top = if (dark) Color(0xCC294762) else Color(0xCCE4F2FF)
+        val bottom = if (dark) Color(0xCC1B344F) else Color(0xD9B9D8F6)
+        val edge = if (dark) Color(0xFF567B9C) else Color(0xFF8EB5D8)
+        OutlinedButton(
+            onClick = onClick,
+            modifier = modifier.heightIn(min = 56.dp).clip(shape)
+                .background(Brush.verticalGradient(listOf(top, bottom))),
+            shape = shape,
+            border = BorderStroke(1.dp, edge),
+        ) {
+            Text(
+                label,
+                color = MaterialTheme.colorScheme.onSurface,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+
     private fun requestRecording() {
+        if (RecordingService.state.value.id != null) { showListening = true; return }
         if (openingVoice || voiceCall?.state?.value?.ended == false) return
         message.value = null
         val missing = listOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
@@ -390,9 +484,11 @@ class MainActivity : ComponentActivity() {
         }
         scope.launch {
             playJob?.cancelAndJoin()
+            app.abrain.archive.ArchivePlaybackOwner.stop()
             playback.value = null
             try {
                 startForegroundService(Intent(this@MainActivity, RecordingService::class.java).setAction(RecordingService.START))
+                showListening = true
             } catch (_: IllegalStateException) {
                 message.value = "请在 App 打开时启动录音。"
             } catch (_: SecurityException) {
@@ -491,7 +587,7 @@ class MainActivity : ComponentActivity() {
     private fun closeVoice() {
         showVoice = false
         pendingVoice = null
-        voiceCall?.stop()
+        VoiceCallService.active?.hangUp() ?: stopService(Intent(this, VoiceCallService::class.java))
         window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
@@ -501,8 +597,9 @@ class MainActivity : ComponentActivity() {
         scope.launch {
             try {
                 playJob?.cancelAndJoin()
+                app.abrain.archive.ArchivePlaybackOwner.stop()
                 if (showVoice && RecordingService.state.value.id == null) {
-                    voiceCall = BailianCall(this@MainActivity, settings)
+                    if (settings.configured) VoiceCallService.start(this@MainActivity)
                 }
             } finally {
                 openingVoice = false
@@ -510,10 +607,78 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun reportMediaNotice(notice: String) {
+        VoiceCallService.pictures.value = VoiceCallService.pictures.value.copy(notice = notice)
+    }
+
+    private fun toggleCallCamera() {
+        if (mediaPermissionPending || voiceCall?.state?.value?.live != true) return
+        if (hasPermission(Manifest.permission.CAMERA)) {
+            VoiceCallService.active?.toggleCamera(display?.rotation ?: 0)
+        } else {
+            mediaPermissionPending = true
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun toggleCallShare() {
+        if (mediaPermissionPending || voiceCall?.state?.value?.live != true) return
+        if (VoiceCallService.pictures.value.source == CallPictureSource.SCREEN) {
+            VoiceCallService.active?.stopShare()
+        } else if (!hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+            mediaPermissionPending = true
+            callNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            requestScreenCapture()
+        }
+    }
+
+    private fun requestScreenCapture() {
+        mediaPermissionPending = true
+        try {
+            sharePermission.launch(getSystemService(android.media.projection.MediaProjectionManager::class.java)
+                .createScreenCaptureIntent())
+        } catch (_: RuntimeException) {
+            mediaPermissionPending = false
+            reportMediaNotice("此设备无法开始屏幕共享。")
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        resumeSharedCall(intent)
+        if (intent.getBooleanExtra("open_listening", false)) showListening = true
+    }
+
+    private fun resumeSharedCall(intent: Intent?) {
+        val call = VoiceCallService.call.value ?: return
+        if (call.state.value.ended || (intent?.action != VoiceCallService.RETURN &&
+            VoiceCallService.pictures.value.source != CallPictureSource.SCREEN)) return
+        voiceCall = call
+        showVoice = true
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        VoiceCallService.uiVisible = true
+    }
+
     private fun showTranscript(id: String) {
         scope.launch {
             try {
-                transcript = withContext(Dispatchers.IO) { ArchiveRepository.get(this@MainActivity).voiceLines(id) }
+                val hasListening = withContext(Dispatchers.IO) {
+                    ArchiveRepository.get(this@MainActivity).listeningLines(id).isNotEmpty()
+                }
+                if (hasListening) { timelineSession = id; return@launch }
+                transcript = withContext(Dispatchers.IO) {
+                    val archive = ArchiveRepository.get(this@MainActivity)
+                    val turns = archive.voiceLines(id)
+                    if (turns.isNotEmpty()) turns else archive.listeningLines(id).mapIndexed { index, line ->
+                        VoiceLine(id, index, if (line.status == "final") "你" else if (line.status == "gap") "字幕缺失" else "未确认",
+                            line.text, false)
+                    }
+                }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 message.value = "暂时无法打开这段对话。"
@@ -555,12 +720,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         stopPlayback()
-        if (showVoice && pendingVoice == null && !voicePermissionError) closeVoice()
+        VoiceCallService.uiVisible = false
+        if (showVoice && pendingVoice == null && !voicePermissionError && !mediaPermissionPending &&
+            VoiceCallService.pictures.value.source != CallPictureSource.SCREEN) closeVoice()
         super.onStop()
     }
 
     override fun onDestroy() {
-        voiceCall?.stop()
         scope.cancel()
         super.onDestroy()
     }

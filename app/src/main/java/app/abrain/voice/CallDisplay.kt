@@ -4,7 +4,7 @@ internal enum class CallDisplayMode {
     PORTRAIT, SUBTITLES;
 
     companion object {
-        val Default = SUBTITLES
+        val Default = PORTRAIT
     }
 }
 

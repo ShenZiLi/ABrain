@@ -40,4 +40,5 @@ dependencies {
     implementation(libs.okhttp)
     ksp(libs.room.compiler)
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
 }

@@ -12,7 +12,6 @@ import app.abrain.archive.Session
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 
 @Entity(tableName = "memory_sources")
 data class MemorySource(
@@ -20,9 +19,12 @@ data class MemorySource(
     val title: String,
     val day: String,
     val raw: String,
+    @androidx.room.ColumnInfo(defaultValue = "0") val importedAt: Long = 0,
 )
 
-data class SourceHeader(val ref: String, val title: String, val day: String)
+data class SourceHeader(val ref: String, val title: String, val day: String, val createdAt: Long = 0) {
+    val conversation get() = ref.startsWith("v:")
+}
 
 @Entity(tableName = "memory_dimensions", indices = [Index(value = ["profile", "name"], unique = true)])
 data class MemoryDimension(
@@ -56,8 +58,8 @@ internal const val DAILY = "daily"
 
 internal fun conversationHeader(session: Session): SourceHeader {
     val start = Instant.ofEpochMilli(session.createdAt).atZone(ZoneId.systemDefault())
-    val time = start.format(DateTimeFormatter.ofPattern("HH:mm"))
-    return SourceHeader("v:${session.id}", "实时对话 · $time", start.toLocalDate().toString())
+    return SourceHeader("v:${session.id}", if (session.kind.startsWith("listening")) "倾听记录" else "实时对话",
+        start.toLocalDate().toString(), session.createdAt)
 }
 
 @Dao
@@ -67,16 +69,28 @@ interface MemoryDao {
     @Update fun updateDimension(dimension: MemoryDimension)
     @Insert fun saveRevision(revision: MemoryRevision)
 
-    @Query("SELECT 'd:' || id AS ref, title, day FROM memory_sources ORDER BY day DESC, title")
+    @Query("SELECT 'd:' || id AS ref, title, day, importedAt AS createdAt FROM memory_sources ORDER BY importedAt DESC, id DESC")
     fun imports(): Flow<List<SourceHeader>>
+
+    @Query("DELETE FROM memory_sources WHERE id = :id")
+    fun deleteImport(id: String)
+
+    @Query("""DELETE FROM voice_lines WHERE sessionId = :id
+        AND EXISTS(SELECT 1 FROM sessions WHERE id = :id AND status IN ('complete', 'interrupted'))""")
+    fun deleteConversation(id: String)
+
+    @Query("""DELETE FROM listening_lines WHERE sessionId = :id
+        AND EXISTS(SELECT 1 FROM sessions WHERE id = :id AND status IN ('complete', 'interrupted'))""")
+    fun deleteListening(id: String)
 
     @Query("SELECT * FROM memory_sources WHERE id = :id")
     fun source(id: String): MemorySource?
 
     @Query(
         """SELECT * FROM sessions WHERE status IN ('complete', 'interrupted')
-           AND EXISTS(SELECT 1 FROM voice_lines WHERE sessionId = sessions.id)
-           ORDER BY createdAt DESC""",
+           AND (EXISTS(SELECT 1 FROM voice_lines WHERE sessionId = sessions.id)
+                OR EXISTS(SELECT 1 FROM listening_lines WHERE sessionId = sessions.id))
+           ORDER BY createdAt DESC, id DESC""",
     )
     fun conversations(): Flow<List<Session>>
 

@@ -33,7 +33,7 @@ internal class RecordingNotification(private val context: Context) {
     ): Notification {
         val open = PendingIntent.getActivity(
             context, 0, Intent(context, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("open_listening", true),
             PendingIntent.FLAG_IMMUTABLE,
         )
         return Notification.Builder(context, CHANNEL)
@@ -48,7 +48,8 @@ internal class RecordingNotification(private val context: Context) {
             .setOngoing(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .apply {
-                if (!paused) addAction(Notification.Action.Builder(null, "暂停", action(id, RecordingService.PAUSE)).build())
+                addAction(Notification.Action.Builder(null, if (paused) "继续" else "暂停",
+                    action(id, if (paused) RecordingService.RESUME else RecordingService.PAUSE)).build())
                 addAction(Notification.Action.Builder(null, "结束", action(id, RecordingService.FINISH)).build())
             }
             .build()

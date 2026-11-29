@@ -6,7 +6,15 @@ import java.util.UUID
 import java.util.concurrent.Callable
 import kotlinx.coroutines.flow.combine
 
-internal data class RawMaterial(val header: SourceHeader, val document: String)
+internal data class RawMaterial(
+    val header: SourceHeader,
+    val document: String,
+    val turns: List<app.abrain.archive.VoiceLine> = emptyList(),
+    val listeningSessionId: String? = null,
+)
+
+internal fun recentSources(sources: List<SourceHeader>): List<SourceHeader> =
+    sources.sortedWith(compareByDescending<SourceHeader> { it.createdAt }.thenByDescending { it.ref })
 
 internal data class MemoryInput(
     val dimension: MemoryDimension,
@@ -30,31 +38,57 @@ internal class MemoryRepository(private val db: ArchiveDatabase) {
     private val dao = db.memory()
     val dimensions = dao.dimensions()
     val sources = combine(dao.imports(), dao.conversations()) { imported, conversations ->
-        (imported + conversations.map(::conversationHeader)).sortedByDescending { it.day }
+        recentSources(imported + conversations.map(::conversationHeader))
     }
 
     fun addSource(title: String, day: String, raw: String) {
         require(title.isNotBlank() && raw.isNotBlank())
         val date = LocalDate.parse(day).toString()
         require(date.length == 10)
-        dao.insertSource(MemorySource(UUID.randomUUID().toString(), title.take(200), date, raw))
+        dao.insertSource(MemorySource(UUID.randomUUID().toString(), title.take(200), date, raw, System.currentTimeMillis()))
     }
 
     fun material(ref: String): RawMaterial? {
         if (ref.startsWith("d:")) {
             val row = dao.source(ref.removePrefix("d:")) ?: return null
-            return RawMaterial(SourceHeader(ref, row.title, row.day), row.raw)
+            return RawMaterial(SourceHeader(ref, row.title, row.day, row.importedAt), row.raw)
         }
         if (!ref.startsWith("v:")) return null
         val id = ref.removePrefix("v:")
         val session = db.archive().session(id) ?: return null
         if (session.status !in listOf("complete", "interrupted")) return null
         val lines = db.archive().voiceLines(id)
+        if (session.kind.startsWith("listening")) {
+            val subtitles = db.archive().listeningLines(id)
+            if (subtitles.isEmpty()) return null
+            return RawMaterial(conversationHeader(session), subtitles.joinToString("\n\n") {
+                val prefix = when (it.status) { "gap" -> "〔字幕缺失〕"; "partial" -> "〔未确认〕"; else -> "" }
+                prefix + it.text
+            }, listeningSessionId = id)
+        }
         if (lines.isEmpty()) return null
         return RawMaterial(
             conversationHeader(session),
             lines.joinToString("\n\n") { line -> "${line.speaker}：${line.text}" },
+            lines,
         )
+    }
+
+    fun deleteSources(refs: Set<String>) {
+        db.runInTransaction {
+            refs.forEach { ref ->
+                require(material(ref) != null) { "原文已不可用，请刷新后重试。" }
+                when {
+                    ref.startsWith("d:") -> dao.deleteImport(ref.removePrefix("d:"))
+                    ref.startsWith("v:") -> {
+                        dao.deleteConversation(ref.removePrefix("v:"))
+                        dao.deleteListening(ref.removePrefix("v:"))
+                        db.archive().deleteRecognitionTasks(ref.removePrefix("v:"))
+                        db.archive().deleteSummary(ref.removePrefix("v:"))
+                    }
+                }
+            }
+        }
     }
 
     fun saveDimension(dimension: MemoryDimension, existing: Boolean) {
@@ -94,6 +128,7 @@ internal class MemoryRepository(private val db: ArchiveDatabase) {
             }
             val savedAt = System.currentTimeMillis()
             val refs = input.raw.map { it.header.ref }
+            check(refs.all { material(it) != null }) { "原文已删除，请重新选择资料并提炼。" }
             fun revision(layer: Int, day: String, old: MemoryRevision?, markdown: String, inherited: List<String>) =
                 MemoryRevision(
                     id, layer, day, (old?.version ?: 0) + 1, markdown,

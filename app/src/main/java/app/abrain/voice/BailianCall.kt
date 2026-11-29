@@ -36,6 +36,7 @@ internal data class CallState(
     val phase: CallPhase = CallPhase.CONNECTING,
     val live: Boolean = false,
     val speaking: Boolean = false,
+    val inputLevel: Float = 0f,
     val ended: Boolean = false,
     val muted: Boolean = false,
     val draft: String = "",
@@ -63,6 +64,11 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
     private var closed = false
     private var reconnectAttempts = 0
     private var reconnecting = false
+    private var audioAppended = false
+    private var lastPictureSent = -FRAME_INTERVAL_MS
+    private var userSpeaking = false
+    private var latestPicture: Picture? = null
+    private data class Picture(val jpeg: ByteArray, val captured: Long, val active: () -> Boolean)
     private val turns = VoiceTurns()
     private var ordinal = 0
     private val samples = ShortArray(640)
@@ -76,10 +82,12 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
     private fun openSocket() {
         worker.post {
             if (closed) return@post
+            audioAppended = false
+            userSpeaking = false
             socket = bailianHttp.newWebSocket(bailianRequest(settings), object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     worker.post {
-                        if (!closed) try {
+                        if (!closed && socket === webSocket) try {
                             event(JSONObject(text))
                         } catch (_: Exception) {
                             finish("语音会话处理失败，已保存可用内容。")
@@ -89,11 +97,11 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(1000, null)
-                    worker.post { disconnected("语音连接已结束。") }
+                    worker.post { if (socket === webSocket) disconnected("语音连接已结束。") }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    worker.post { disconnected(bailianFailure(response?.code), response?.code) }
+                    worker.post { if (socket === webSocket) disconnected(bailianFailure(response?.code), response?.code) }
                 }
             })
             if (reconnecting) worker.postDelayed(reconnectTimeout, 12_000)
@@ -141,6 +149,7 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
             try {
                 val muted = !state.value.muted
                 if (muted) {
+                    userSpeaking = false
                     source.stop()
                     turns.clearSpeech()
                     if (!reconnecting) send(JSONObject().put("type", "input_audio_buffer.clear"))
@@ -150,7 +159,7 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
                     check(source.recordingState == AudioRecord.RECORDSTATE_RECORDING)
                     archivedPcm?.let { it.resume(it.framesCaptured * 1_000L / SAMPLE_RATE) }
                 }
-                mutableState.value = mutableState.value.copy(muted = muted)
+                mutableState.value = mutableState.value.copy(muted = muted, inputLevel = 0f)
             } catch (_: Exception) {
                 finish("无法切换麦克风，已保存可用内容。")
             }
@@ -159,6 +168,31 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
 
     fun stop() {
         if (!state.value.ended) worker.post { finish() }
+    }
+
+    fun sendPicture(jpeg: ByteArray, sourceIsActive: () -> Boolean) {
+        if (jpeg.isEmpty() || jpeg.size > MAX_PICTURE_BYTES) return
+        val picture = Picture(jpeg, SystemClock.elapsedRealtime(), sourceIsActive)
+        worker.post {
+            if (closed || !picture.active()) return@post
+            latestPicture = picture
+            flushPicture()
+        }
+    }
+
+    private fun flushPicture() {
+        val connection = socket ?: return
+        val picture = latestPicture ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (closed || reconnecting || !state.value.live || !audioAppended || !userSpeaking ||
+            !picture.active() || now - picture.captured > FRAME_INTERVAL_MS * 2 ||
+            now - lastPictureSent < FRAME_INTERVAL_MS || connection.queueSize() > 4 * 1024
+        ) return
+        if (connection.send(JSONObject().put("type", "input_image_buffer.append")
+            .put("image", Base64.encodeToString(picture.jpeg, Base64.NO_WRAP)).toString())) {
+            lastPictureSent = now
+            latestPicture = null
+        }
     }
 
     private fun event(event: JSONObject) {
@@ -179,12 +213,16 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
                 worker.postDelayed({ if (!closed && !reconnecting) refreshReply() }, 1_200)
             }
             "input_audio_buffer.speech_started" -> if (!state.value.muted) {
+                userSpeaking = true
+                flushPicture()
                 event.optString("item_id").takeIf { it.isNotBlank() }?.let(turns::heardSpeech)
                 if (!turns.active) mutableState.value = mutableState.value.copy(
                     status = "正在听...", phase = CallPhase.LISTENING,
                 )
             }
+            "input_audio_buffer.speech_stopped" -> userSpeaking = false
             "input_audio_buffer.committed" -> if (!state.value.muted) {
+                userSpeaking = false
                 turns.confirmedSpeech(event.optString("item_id"))?.let { reply ->
                     retireDrainedReply()
                     if (turns.head === reply) endReply(reply, interrupted = true)
@@ -284,6 +322,8 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
         worker.post(pump)
     }
 
+    private var lastLevelAt = 0L
+
     private val pump = object : Runnable {
         override fun run() {
             val source = mic ?: return
@@ -291,6 +331,13 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
             try {
                 val count = if (state.value.muted) 0 else source.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
                 check(count >= 0)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastLevelAt >= 60) {
+                    lastLevelAt = now
+                    mutableState.value = mutableState.value.copy(
+                        inputLevel = if (state.value.muted) 0f else callInputLevel(samples, count),
+                    )
+                }
                 if (count > 0) {
                     archivedPcm?.append(samples, count)
                     val connection = socket
@@ -300,6 +347,7 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
                         check(connection.queueSize() < SAMPLE_RATE * 3L * 3)
                         send(JSONObject().put("type", "input_audio_buffer.append")
                             .put("audio", Base64.encodeToString(data.array(), Base64.NO_WRAP)))
+                        audioAppended = true
                     }
                 }
                 turns.head?.let { reply ->
@@ -383,7 +431,7 @@ internal class BailianCall(context: Context, private val settings: BailianSettin
         runCatching { archive?.state(id, if (finalReason == null) "complete" else "interrupted", finalReason) }
         mutableState.value = mutableState.value.copy(
             status = finalReason ?: "当前通话已结束", live = false, speaking = false,
-            ended = true, phase = CallPhase.ENDED,
+            ended = true, phase = CallPhase.ENDED, inputLevel = 0f,
         )
         thread.quitSafely()
     }

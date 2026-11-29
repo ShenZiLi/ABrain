@@ -16,18 +16,29 @@ import android.os.PowerManager
 import android.os.SystemClock
 import app.abrain.archive.ArchiveRepository
 import app.abrain.archive.Segment
+import app.abrain.archive.ListeningLine
+import app.abrain.voice.BailianSettingsStore
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-internal enum class ListeningPhase { IDLE, PREPARING, RECORDING, PAUSED, ENDING }
+internal enum class ListeningPhase { IDLE, PREPARING, RECORDING, PAUSED, ENDING, SAVED }
 
 internal data class ListeningState(
     val id: String? = null,
     val phase: ListeningPhase = ListeningPhase.IDLE,
     val seconds: Long = 0,
     val error: String? = null,
+    val savedId: String? = null,
+    val lines: List<ListeningLine> = emptyList(),
+    val draft: String = "",
+    val subtitleNotice: String? = null,
+    val settling: Boolean = false,
+    val amplitude: Float = 0f,
+    val tasks: List<app.abrain.archive.RecognitionTask> = emptyList(),
+    val startedAt: Long = 0,
+    val draftOffsetMs: Long = 0,
 )
 
 class RecordingService : Service() {
@@ -40,6 +51,11 @@ class RecordingService : Service() {
     private var callback: AudioManager.AudioRecordingCallback? = null
     private var shutdownMessage: String? = null
     private var ownsSession = false
+    private var recognition: ListeningRecognition? = null
+    private var finishRequested = false
+    private var draining = false
+    private var drainingClient: ListeningRecognition? = null
+    private val settledCallbacks = mutableListOf<() -> Unit>()
     private var origin = 0L
     private val samples = ShortArray(SAMPLE_RATE / 10)
     private val wakeLock by lazy {
@@ -60,10 +76,15 @@ class RecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val id = intent?.getStringExtra(SESSION_ID)
         when (intent?.action) {
+            RETRY_SUBTITLES -> worker.post {
+                if (mutableState.value.phase == ListeningPhase.RECORDING && !draining) {
+                    settleRecognition { startRecognition() }
+                }
+            }
             START -> if (mutableState.value.id == null) {
                 val newId = UUID.randomUUID().toString()
                 ownsSession = true
-                mutableState.value = ListeningState(newId, ListeningPhase.PREPARING)
+                mutableState.value = ListeningState(newId, ListeningPhase.PREPARING, startedAt = System.currentTimeMillis())
                 try {
                     startForeground(
                         RecordingNotification.ID, notifications.build(newId, "正在准备录音"),
@@ -81,7 +102,7 @@ class RecordingService : Service() {
                         if (mutableState.value.id != id || session == null) return@post
                         when (intent.action) {
                             PAUSE -> pause(id)
-                            RESUME -> if (mutableState.value.phase == ListeningPhase.PAUSED) capture(id)
+                            RESUME -> if (mutableState.value.phase == ListeningPhase.PAUSED && !mutableState.value.settling) capture(id)
                             FINISH -> complete(id)
                         }
                     }
@@ -137,6 +158,7 @@ class RecordingService : Service() {
             session?.resume(SystemClock.elapsedRealtime() - origin)
             archive?.state(id, "recording")
             update(id, ListeningPhase.RECORDING, "正在静默倾听")
+            startRecognition()
             worker.post(read)
         } catch (_: Exception) {
             complete(id, "无法使用麦克风或更新录音档案。", saveTail = false)
@@ -157,7 +179,14 @@ class RecordingService : Service() {
                 return
             }
             try {
+                val offsetMs = session?.nextSampleMs ?: (SystemClock.elapsedRealtime() - origin)
                 session?.append(samples, frames)
+                if (frames > 0) {
+                    var peak = 0
+                    for (index in 0 until frames) peak = maxOf(peak, kotlin.math.abs(samples[index].toInt()))
+                    mutableState.value = mutableState.value.copy(amplitude = peak / 32768f)
+                }
+                recognition?.offer(samples, frames, offsetMs)
                 if (seconds() != mutableState.value.seconds) {
                     mutableState.value = mutableState.value.copy(seconds = seconds())
                 }
@@ -172,6 +201,7 @@ class RecordingService : Service() {
     private fun pause(id: String) {
         if (microphone == null) return
         releaseMicrophone()
+        settleRecognition {}
         try {
             session?.pause()
             archive?.state(id, "paused")
@@ -181,9 +211,68 @@ class RecordingService : Service() {
         }
     }
 
+    private fun startRecognition() {
+        val state = mutableState.value
+        val id = state.id ?: return
+        if (state.phase != ListeningPhase.RECORDING || recognition != null) return
+        try {
+            recognition = ListeningRecognition(id, BailianSettingsStore(this).load(), worker,
+                onLine = { line ->
+                    if (mutableState.value.id != id) return@ListeningRecognition
+                    try {
+                        archive?.save(line)
+                        val previous = mutableState.value
+                        mutableState.value = previous.copy(lines = (previous.lines.filterNot { it.itemKey == line.itemKey } + line)
+                            .sortedWith(compareBy({ it.offsetMs }, { it.itemKey })))
+                    } catch (_: Exception) {
+                        mutableState.value = mutableState.value.copy(subtitleNotice = "字幕保存失败，请检查设备存储。")
+                    }
+                },
+                onDraft = { if (mutableState.value.id == id) mutableState.value = mutableState.value.copy(draft = it) },
+                onStatus = { if (mutableState.value.id == id) mutableState.value = mutableState.value.copy(subtitleNotice = it) },
+                options = BailianSettingsStore(this).loadRecognition(),
+                recentContext = state.lines.filter { it.status == "final" }.takeLast(5).map { it.text },
+                onTask = { task ->
+                    if (mutableState.value.id == id) {
+                        try {
+                            archive?.save(task)
+                            val previous = mutableState.value
+                            mutableState.value = previous.copy(tasks = previous.tasks.filterNot { it.taskId == task.taskId } + task)
+                        } catch (_: Exception) {
+                            mutableState.value = mutableState.value.copy(subtitleNotice = "识别用量保存失败，请检查设备存储。")
+                        }
+                    }
+                })
+        } catch (_: Exception) {
+            mutableState.value = state.copy(subtitleNotice = "无法读取百炼配置，录音继续。")
+        }
+    }
+
+    private fun settleRecognition(done: () -> Unit) {
+        settledCallbacks += done
+        if (draining) return
+        val current = recognition
+        recognition = null
+        fun settled() {
+            draining = false
+            drainingClient = null
+            mutableState.value = mutableState.value.copy(settling = false)
+            val callbacks = settledCallbacks.toList()
+            settledCallbacks.clear()
+            callbacks.forEach { it() }
+        }
+        if (current == null) { settled(); return }
+        draining = true
+        drainingClient = current
+        mutableState.value = mutableState.value.copy(settling = true)
+        current.finish { settled() }
+    }
+
     private fun complete(id: String, reason: String? = null, saveTail: Boolean = true) {
+        if (finishRequested) return
+        finishRequested = true
         releaseMicrophone()
-        mutableState.value = ListeningState(id, ListeningPhase.ENDING, seconds())
+        mutableState.value = mutableState.value.copy(phase = ListeningPhase.ENDING, seconds = seconds())
         var error = reason
         try {
             session?.finish(saveTail)
@@ -191,16 +280,26 @@ class RecordingService : Service() {
             error = "录音保存不完整，请检查剩余空间。"
         }
         session = null
-        try {
-            archive?.state(id, if (error == null) "complete" else "interrupted", error)
-        } catch (_: Exception) {
-            error = "暂时无法更新档案，已封存片段将在重新打开时恢复。"
-        }
-        archive = null
-        Handler(mainLooper).post {
-            shutdownMessage = error
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        settleRecognition {
+            try {
+                if (mutableState.value.lines.isEmpty()) {
+                    val line = ListeningLine(id, "no-subtitle", 0, "本次暂无字幕，录音已保存。", "gap")
+                    archive?.save(line)
+                    mutableState.value = mutableState.value.copy(lines = listOf(line))
+                }
+                archive?.state(id, if (error == null) "complete" else "interrupted", error)
+            } catch (_: Exception) {
+                error = "暂时无法更新档案，已封存片段将在重新打开时恢复。"
+            }
+            archive = null
+            mutableState.value = mutableState.value.copy(
+                id = null, savedId = id, phase = ListeningPhase.SAVED, error = error, settling = false,
+            )
+            ListeningSummaryJobs.request(applicationContext, id)
+            Handler(mainLooper).post {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
     }
 
@@ -219,21 +318,25 @@ class RecordingService : Service() {
 
     private fun update(id: String, phase: ListeningPhase, label: String) {
         val seconds = seconds()
-        mutableState.value = ListeningState(id, phase, seconds)
+        mutableState.value = mutableState.value.copy(id = id, phase = phase, seconds = seconds)
         notifications.show(id, label, seconds, phase == ListeningPhase.PAUSED)
     }
 
     override fun onDestroy() {
         val id = if (ownsSession) mutableState.value.id else null
         worker.post {
-            if (id != null && session != null) {
+            recognition?.cancel()
+            drainingClient?.cancel()
+            recognition = null
+            if (id != null && mutableState.value.phase != ListeningPhase.SAVED) {
                 releaseMicrophone()
                 val saved = runCatching { session?.finish() }.isSuccess
                 val reason = if (saved) "录音服务已停止。" else "录音保存不完整，请检查剩余空间。"
+                val draft = mutableState.value.draft
+                if (draft.isNotBlank()) runCatching {
+                    archive?.save(ListeningLine(id, "interrupted-draft", SystemClock.elapsedRealtime() - origin, draft, "partial"))
+                }
                 runCatching { archive?.state(id, "interrupted", reason) }
-                Handler(mainLooper).post { mutableState.value = ListeningState(error = reason) }
-            } else if (id != null) {
-                val reason = shutdownMessage
                 Handler(mainLooper).post { mutableState.value = ListeningState(error = reason) }
             }
             releaseMicrophone()
@@ -247,6 +350,7 @@ class RecordingService : Service() {
         internal const val PAUSE = "app.abrain.PAUSE"
         internal const val RESUME = "app.abrain.RESUME"
         internal const val FINISH = "app.abrain.FINISH"
+        internal const val RETRY_SUBTITLES = "app.abrain.RETRY_SUBTITLES"
         internal const val SESSION_ID = "session"
         private val mutableState = MutableStateFlow(ListeningState())
         internal val state = mutableState.asStateFlow()

@@ -1,12 +1,14 @@
 package app.abrain.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalContentColor
@@ -24,22 +26,24 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import app.abrain.R
 
 private val Ink = Color(0xFF142B46)
 private val Ocean = Color(0xFF155678)
 private val Slate = Color(0xFF3E596B)
 private val Frost = Color(0xFFF5FAFD)
 private val Mist = Color(0xFFE5F3FA)
-private val Mint = Color(0xFFE8F7F0)
+private val IconBlue = Color(0xFFD7E9FE)
 
 private val DarkInk = Color(0xFFE8F2FA)
 private val DarkOcean = Color(0xFF7DC4E8)
 private val DarkSlate = Color(0xFFA8C2D3)
 private val DarkFrost = Color(0xFF101D2C)
 private val DarkMist = Color(0xFF16293C)
-private val DarkMint = Color(0xFF122C2A)
+private val DarkBackdropBlue = Color(0xFF172C47)
 
 internal val LocalDarkTheme = compositionLocalOf { false }
 
@@ -86,9 +90,9 @@ internal fun GlassBackdrop(content: @Composable () -> Unit) {
     val dark = LocalDarkTheme.current
     val top = if (dark) Color(0xFF0B1623) else Frost
     val mid = if (dark) DarkMist else Mist
-    val mint = if (dark) DarkMint else Mint
+    val blue = if (dark) DarkBackdropBlue else IconBlue
     val glow = if (dark) Color(0xFF23486A) else Color(0xFFC6DCFA)
-    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(top, mid, mint, top)))) {
+    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(top, mid, blue, top)))) {
         Canvas(Modifier.fillMaxSize()) {
             val radius = size.width * 0.78f
             val center = Offset(size.width * 0.9f, size.height * 0.21f)
@@ -130,6 +134,19 @@ internal fun GlassPanel(
 }
 
 @Composable
+internal fun CompanionAvatar(
+    modifier: Modifier = Modifier,
+    description: String? = "伴侣头像",
+    @androidx.annotation.DrawableRes imageResource: Int = R.drawable.companion_avatar,
+) {
+    Image(
+        painter = painterResource(imageResource),
+        contentDescription = description,
+        modifier = modifier.clip(CircleShape),
+    )
+}
+
+@Composable
 internal fun ListeningOrb(recording: Boolean, diameter: Dp = 128.dp) {
     val dark = LocalDarkTheme.current
     val ink = if (dark) Color(0xFFB7E4F7) else Ocean
@@ -146,7 +163,7 @@ internal fun ListeningOrb(recording: Boolean, diameter: Dp = 128.dp) {
             brush = Brush.linearGradient(listOf(
                 if (dark) Color(0xFF1F3A52) else Color.White,
                 if (dark) Color(0xFF2A5570) else Color(0xFFBEE4F6),
-                if (dark) Color(0xFF26594E) else Color(0xFFD8F2E7),
+                if (dark) Color(0xFF304E77) else IconBlue,
             )),
             radius = radius,
         )

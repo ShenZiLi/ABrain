@@ -64,7 +64,7 @@ internal fun suggestCriteria(settings: BailianSettings, entry: MemoryDimension, 
     return criteria
 }
 
-private fun callMemory(settings: BailianSettings, instructions: String, payload: JSONObject): JSONObject {
+internal fun callMemory(settings: BailianSettings, instructions: String, payload: JSONObject): JSONObject {
     check(settings.configured) { "请先在设置中选择阿里百炼并保存。" }
     val input = payload.toString()
     val encoded = JSONObject().put("model", BAILIAN_MEMORY_MODEL)

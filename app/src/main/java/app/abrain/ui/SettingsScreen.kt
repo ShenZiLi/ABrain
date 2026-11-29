@@ -1,5 +1,15 @@
 package app.abrain.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -24,14 +34,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -120,41 +127,50 @@ internal fun SettingsScreen(
                             onSelect = { enabled = it == bailian },
                         )
                     }
-                    if (enabled) {
-                        SettingsSection("模型配置") {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("实时语音模型", style = typography.labelLarge, color = palette.onSurfaceVariant)
-                                SettingsDropdown(voiceModel, enabled = !busy)
+                    val disclosureDuration = motionDuration(Motion.EnterMs)
+                    AnimatedVisibility(
+                        visible = enabled,
+                        enter = fadeIn(tween(disclosureDuration, easing = EaseOutStrong)) +
+                            expandVertically(tween(disclosureDuration, easing = EaseOutStrong), expandFrom = Alignment.Top),
+                        exit = fadeOut(tween(disclosureDuration, easing = EaseOutStrong)) +
+                            shrinkVertically(tween(disclosureDuration, easing = EaseOutStrong), shrinkTowards = Alignment.Top),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            SettingsSection("模型配置") {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("实时语音模型", style = typography.labelLarge, color = palette.onSurfaceVariant)
+                                    SettingsDropdown(voiceModel, enabled = !busy)
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("提炼模型", style = typography.labelLarge, color = palette.onSurfaceVariant)
+                                    SettingsDropdown(memoryModel, enabled = !busy)
+                                }
                             }
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("提炼模型", style = typography.labelLarge, color = palette.onSurfaceVariant)
-                                SettingsDropdown(memoryModel, enabled = !busy)
-                            }
-                        }
-                        SettingsSection("连接配置") {
-                            Text("实时语音和提炼共用此连接。",
-                                color = palette.onSurfaceVariant, style = typography.bodySmall)
-                            ConnectionField(workspace, { workspace = it.take(63) },
-                                label = "业务空间 ID", hint = "输入业务空间 ID",
-                                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                                enabled = !busy)
-                            if (workspaceId.isNotEmpty() && !validWorkspace) {
-                                Text("请输入有效的业务空间 ID。", color = palette.error, style = typography.bodySmall)
-                            }
-                            ConnectionField(key, { key = it.take(256) }, label = "API Key",
-                                hint = if (showSavedKey) "·".repeat(saved.apiKey.length) else "输入 API Key",
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                visualTransformation = PasswordVisualTransformation(), enabled = !busy,
-                                trailingIcon = if (showSavedKey || key.isNotEmpty()) {
-                                    {
-                                        ClearKeyButton(enabled = !busy) {
-                                            key = ""
-                                            keyCleared = true
+                            SettingsSection("连接配置") {
+                                Text("实时语音和提炼共用此连接。",
+                                    color = palette.onSurfaceVariant, style = typography.bodySmall)
+                                ConnectionField(workspace, { workspace = it.take(63) },
+                                    label = "业务空间 ID", hint = "输入业务空间 ID",
+                                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                                    enabled = !busy)
+                                if (workspaceId.isNotEmpty() && !validWorkspace) {
+                                    Text("请输入有效的业务空间 ID。", color = palette.error, style = typography.bodySmall)
+                                }
+                                ConnectionField(key, { key = it.take(256) }, label = "API Key",
+                                    hint = if (showSavedKey) "·".repeat(saved.apiKey.length) else "输入 API Key",
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                    visualTransformation = PasswordVisualTransformation(), enabled = !busy,
+                                    trailingIcon = if (showSavedKey || key.isNotEmpty()) {
+                                        {
+                                            ClearKeyButton(enabled = !busy) {
+                                                key = ""
+                                                keyCleared = true
+                                            }
                                         }
-                                    }
-                                } else null)
-                            if (edited.isNotEmpty() && !validKey) {
-                                Text("请输入有效格式的百炼 API Key。", color = palette.error, style = typography.bodySmall)
+                                    } else null)
+                                if (edited.isNotEmpty() && !validKey) {
+                                    Text("请输入有效格式的百炼 API Key。", color = palette.error, style = typography.bodySmall)
+                                }
                             }
                         }
                     }
@@ -277,6 +293,9 @@ private fun SettingsDropdown(
 ) {
     var expanded by remember { mutableStateOf(false) }
     var anchorWidth by remember { mutableIntStateOf(0) }
+    val duration = motionDuration(160)
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f,
+        tween(duration, easing = EaseOutStrong), label = "dropdown-arrow")
     val palette = MaterialTheme.colorScheme
     Box(Modifier.fillMaxWidth()) {
         OutlinedButton(
@@ -289,13 +308,17 @@ private fun SettingsDropdown(
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 mark?.let { MarkTile(it) }
-                DropdownLabel(selected, showDetail = false, modifier = Modifier.weight(1f))
-                Canvas(Modifier.size(14.dp)) {
+                AnimatedContent(selected, Modifier.weight(1f), transitionSpec = {
+                    fadeIn(tween(duration, easing = EaseOutStrong)) togetherWith fadeOut(tween(duration, easing = EaseOutStrong))
+                }, label = "dropdown-selection") { option ->
+                    DropdownLabel(option, showDetail = false)
+                }
+                Canvas(Modifier.size(14.dp).graphicsLayer { rotationZ = rotation }) {
                     val middleY = size.height * .42f
                     val offset = size.width * .26f
                     val centerX = size.width / 2
-                    val from = middleY + if (expanded) offset / 2 else -offset / 2
-                    val to = middleY + if (expanded) -offset / 2 else offset / 2
+                    val from = middleY - offset / 2
+                    val to = middleY + offset / 2
                     drawLine(palette.primary, Offset(centerX - offset, from), Offset(centerX, to), 1.65.dp.toPx(), StrokeCap.Round)
                     drawLine(palette.primary, Offset(centerX, to), Offset(centerX + offset, from), 1.65.dp.toPx(), StrokeCap.Round)
                 }

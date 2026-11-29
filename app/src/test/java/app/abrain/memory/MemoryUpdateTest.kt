@@ -6,6 +6,24 @@ import org.junit.Test
 
 class MemoryUpdateTest {
     @Test
+    fun recentUsesImportTimeAndSessionTimeInsteadOfMaterialDate() {
+        val older = SourceHeader("v:old", "实时对话", "2026-11-29", 100)
+        val imported = SourceHeader("d:recent", "旧日记", "2020-01-01", 300)
+        val sameTime = SourceHeader("v:new", "实时对话", "2026-11-29", 300)
+        assertEquals(
+            listOf(sameTime, imported, older),
+            recentSources(listOf(older, imported, sameTime)),
+        )
+    }
+
+    @Test
+    fun conversationKeepsExactTimestampOutsideTitle() {
+        val header = conversationHeader(app.abrain.archive.Session("id", 1795900200123, "complete", kind = "voice"))
+        assertEquals(1795900200123, header.createdAt)
+        assertEquals("实时对话", header.title)
+        assertEquals(true, header.conversation)
+    }
+    @Test
     fun snapshotAcceptsMultipleDatesAndUsesAnUndatedVersion() {
         assertEquals("", revisionDay(DOCUMENT, listOf("2026-11-27", "2026-11-28")))
     }

@@ -48,8 +48,70 @@ data class VoiceLine(
     val interrupted: Boolean,
 )
 
+@Entity(tableName = "listening_lines", primaryKeys = ["sessionId", "itemKey"],
+    foreignKeys = [ForeignKey(entity = Session::class, parentColumns = ["id"], childColumns = ["sessionId"])])
+data class ListeningLine(
+    val sessionId: String,
+    val itemKey: String,
+    val offsetMs: Long,
+    val text: String,
+    val status: String,
+    @ColumnInfo(defaultValue = "NULL") val endMs: Long? = null,
+    @ColumnInfo(defaultValue = "'[]'") val wordsJson: String = "[]",
+    @ColumnInfo(defaultValue = "''") val rawJson: String = "",
+    @ColumnInfo(defaultValue = "''") val model: String = "",
+)
+
+@Entity(tableName = "recognition_tasks")
+data class RecognitionTask(
+    @androidx.room.PrimaryKey val taskId: String,
+    val sessionId: String,
+    val model: String,
+    val optionsJson: String,
+    val rawJson: String,
+    val duration: Long,
+    val inputTokens: Long,
+    val outputTokens: Long,
+    val totalTokens: Long,
+    val finished: Boolean,
+)
+
+@Entity(tableName = "listening_summaries")
+data class ListeningSummary(
+    @androidx.room.PrimaryKey val sessionId: String,
+    val markdown: String,
+    val status: String,
+    val error: String,
+)
+
+@Entity(tableName = "imported_audio")
+data class ImportedAudio(
+    @androidx.room.PrimaryKey val sessionId: String,
+    val name: String,
+    val format: String,
+    @ColumnInfo(defaultValue = "0") val decoded: Boolean = false,
+)
+
 @Dao
 interface ArchiveDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE) fun saveTask(task: RecognitionTask)
+    @Query("SELECT * FROM recognition_tasks WHERE sessionId = :id ORDER BY taskId")
+    fun recognitionTasks(id: String): List<RecognitionTask>
+    @Insert(onConflict = OnConflictStrategy.REPLACE) fun saveSummary(summary: ListeningSummary)
+    @Query("SELECT * FROM listening_summaries WHERE sessionId = :id")
+    fun summary(id: String): ListeningSummary?
+    @Query("SELECT * FROM listening_summaries WHERE sessionId = :id")
+    fun observeSummary(id: String): Flow<ListeningSummary?>
+    @Insert(onConflict = OnConflictStrategy.REPLACE) fun saveImport(audio: ImportedAudio)
+    @Query("SELECT * FROM imported_audio WHERE sessionId = :id")
+    fun importedAudio(id: String): ImportedAudio?
+    @Query("DELETE FROM recognition_tasks WHERE sessionId = :id")
+    fun deleteRecognitionTasks(id: String)
+    @Query("DELETE FROM listening_summaries WHERE sessionId = :id")
+    fun deleteSummary(id: String)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) fun saveListeningLine(line: ListeningLine)
+    @Query("SELECT * FROM listening_lines WHERE sessionId = :id ORDER BY offsetMs, itemKey")
+    fun listeningLines(id: String): List<ListeningLine>
     @Insert fun insertSession(session: Session)
     @Insert fun insertVoiceLine(line: VoiceLine)
 
@@ -82,9 +144,10 @@ interface ArchiveDao {
 data class SessionSummaryRow(@androidx.room.Embedded val session: Session, val frameCount: Long)
 
 @Database(
-    entities = [Session::class, Segment::class, VoiceLine::class, MemorySource::class,
+    entities = [Session::class, Segment::class, VoiceLine::class, ListeningLine::class,
+        RecognitionTask::class, ListeningSummary::class, ImportedAudio::class, MemorySource::class,
         MemoryDimension::class, MemoryRevision::class],
-    version = 3,
+    version = 7,
 )
 abstract class ArchiveDatabase : RoomDatabase() {
     abstract fun archive(): ArchiveDao

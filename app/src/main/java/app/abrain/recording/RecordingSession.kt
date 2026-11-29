@@ -18,6 +18,7 @@ internal class RecordingSession(private val seal: (PcmChunk) -> Unit) {
     private var finished = false
     var framesCaptured = 0L
         private set
+    val nextSampleMs get() = resumeAt + (framesSinceResume + fill) * 1000 / SAMPLE_RATE
 
     fun resume(atMs: Long) {
         if (active || finished) return

@@ -36,6 +36,25 @@ internal class BailianSettings(val enabled: Boolean = true, val apiKey: String =
 }
 
 internal class BailianSettingsStore(context: Context) {
+    private val recognitionFile = AtomicFile(File(context.noBackupFilesDir, "message-options.v1"))
+    @Synchronized
+    fun loadRecognition(): app.abrain.recording.MessageOptions = try {
+        val bytes = recognitionFile.readFully()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, deviceKey(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        app.abrain.recording.MessageOptions.from(JSONObject(cipher.doFinal(bytes, 12, bytes.size - 12).decodeToString()))
+    } catch (_: FileNotFoundException) { app.abrain.recording.MessageOptions() }
+
+    @Synchronized
+    fun saveRecognition(options: app.abrain.recording.MessageOptions) {
+        options.validate()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, deviceKey())
+        val bytes = cipher.iv + cipher.doFinal(options.json().toString().encodeToByteArray())
+        val stream = recognitionFile.startWrite()
+        try { stream.write(bytes); recognitionFile.finishWrite(stream) }
+        catch (failure: Exception) { recognitionFile.failWrite(stream); throw failure }
+    }
     private val encrypted = AtomicFile(File(context.noBackupFilesDir, "model-service.v1"))
     private val bootstrap = File(context.filesDir, ".bailian-bootstrap")
     private val alias = "abrain.model-service.v1"
